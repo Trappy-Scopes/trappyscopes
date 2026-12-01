@@ -146,6 +146,7 @@ def capture():
 ## stack (and a py-spy dump where py-spy and passwordless sudo exist), and
 ##   threads.log     the same thread dump at the start and every threads_s
 ##                   (10 min, one per split): a baseline to compare a hang with.
+## py-spy is optional: install_requirements() installs it, once per scope.
 ## The acquisition itself is unchanged.
 
 import csv
@@ -263,6 +264,40 @@ def _watch(exp, scope, period=1.0, stall_s=5.0, output_stall_s=30.0, threads_s=6
 				out_flag, n_out = True, n_out + 1
 				_evidence(exp, "output_stall", n_out, split=len(capturefilelist) - 1,
 						  split_file=os.path.basename(name), split_bytes=b, frames=n)
+
+
+def install_requirements():
+	"""Install py-spy into this Python environment (pip), for the py-spy dump in
+	the stall snapshots. Optional: without it the snapshots and threads.log
+	still carry thread states and Python stacks. Explicit by design; run once
+	per scope. Also checks that `sudo -n` works, which py-spy needs to attach.
+
+	Undo: pip uninstall py-spy
+	"""
+	import shutil, sys
+	here = os.path.join(os.path.dirname(sys.executable), "py-spy")
+	exe = shutil.which("py-spy") or (here if os.path.exists(here) else None)
+	if exe is None:
+		print(Panel(f"{sys.executable} -m pip install py-spy", title="install"))
+		p = subprocess.run([sys.executable, "-m", "pip", "install", "py-spy"],
+						   capture_output=True, text=True, timeout=600)
+		if p.returncode != 0:
+			print(Panel(f"[red]pip failed (rc={p.returncode}).\n{(p.stdout + p.stderr)[-800:]}",
+						title="install"))
+			return False
+		exe = shutil.which("py-spy") or (here if os.path.exists(here) else None)
+	if exe is None:
+		print("[red]py-spy installed but not found next to this Python or on PATH.")
+		return False
+	ver = subprocess.run([exe, "--version"], capture_output=True, text=True).stdout.strip()
+	sudo_ok = subprocess.run(["sudo", "-n", "true"], capture_output=True).returncode == 0
+	print(Panel(f"[green]{ver}[/green] at {exe}\n"
+				+ ("passwordless sudo: yes, stall snapshots will include a py-spy dump"
+				   if sudo_ok else
+				   "[yellow]passwordless sudo: no. py-spy can't attach; snapshots keep "
+				   "thread states and Python stacks without it."),
+				title="install_requirements"))
+	return True
 
 
 def start_evidence(exp, scope):
