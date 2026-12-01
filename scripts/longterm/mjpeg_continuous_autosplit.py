@@ -52,10 +52,12 @@ def populate_exp():
 	exp.attribs["camera_mode"] = "vid_mjpeg_tpts_multi"
 	exp.attribs["group"] = "red_light"
 	exp.attribs["sync_files"] = True
-	## AI generated (Claude), 2026-12: no frame for this long = a stall; the
-	## camera is closed, reopened and reconfigured and recording goes on into
-	## the next split (the stalled one stays partial). None turns it off.
-	exp.attribs["recover_after_s"] = 30
+	## AI generated (Claude), 2026-12: no frame for this long = a stall. It is
+	## logged (snapshot with thread dump), then the camera is closed, reopened
+	## and reconfigured and recording goes on into the next split (the stalled
+	## one stays partial). 5 s: in 208 h of 25 fps recordings (13 intensity
+	## runs, 9-14 Nov) no gap between frames exceeded 0.24 s. None turns it off.
+	exp.attribs["recover_after_s"] = 5
 	print(Panel(Pretty(exp.attribs), title="Experiment Attributes"))
 
 
@@ -116,9 +118,14 @@ def filename_fn(split_no):
 
 
 def _cam_event(kind, **attribs):
-	"""camera_recovery / camera_lost from the camera's split loop: an event, a
-	note, a save. AI generated (Claude), 2026-12."""
+	"""From the camera's split loop: camera_stall (before recovery: the full
+	evidence, snapshot and thread dump included), then camera_recovery or
+	camera_lost (an event, a note, a save). AI generated (Claude), 2026-12."""
 	exp = Experiment.current
+	if kind == "camera_stall":
+		n = attribs.pop("n")
+		_evidence(exp, "camera_stall", n, **attribs)
+		return
 	try:
 		exp.log_event(kind, attribs=attribs)
 		exp.note(f"{kind} #{attribs.get('n')} in split {attribs.get('split')}: "
@@ -238,6 +245,9 @@ def _dump_threads(path):
 
 
 def _watch(exp, scope, period=1.0, stall_s=5.0, output_stall_s=30.0, threads_s=600.0):
+	## With recovery on, the camera's split loop logs camera_stall itself (and
+	## then recovers); the watcher keeps telemetry and output_stall.
+	split_loop_logs_stalls = bool(exp.attribs.get("recover_after_s"))
 	path = exp.newfile("telemetry.csv", abspath=False)
 	threads_path = exp.newfile("threads.log", abspath=False)
 	_dump_threads(threads_path)
@@ -276,7 +286,7 @@ def _watch(exp, scope, period=1.0, stall_s=5.0, output_stall_s=30.0, threads_s=6
 				pass
 			if n != last_n:
 				last_n, t_n, irq_at_frame, cam_flag = n, now, irq, False
-			elif not cam_flag and now - t_n >= stall_s:
+			elif not cam_flag and not split_loop_logs_stalls and now - t_n >= stall_s:
 				cam_flag, n_cam = True, n_cam + 1
 				_evidence(exp, "camera_stall", n_cam, split=len(capturefilelist) - 1,
 						  frames=n, csi_irq_since_last_frame=irq - irq_at_frame)
