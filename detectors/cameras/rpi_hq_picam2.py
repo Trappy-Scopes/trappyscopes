@@ -660,9 +660,12 @@ class Camera(AbstractCamera):
         AI generated (Claude, Anthropic), 2026-12 -- stall recovery, opt-in:
             recover_after_s  no new frame for this long = a stall (None: off,
                              the old behaviour, where a stall blocks forever)
-            on_event         callable(kind, **attribs), told of every stall
-                             before recovery ("camera_stall"), then of the
-                             outcome ("camera_recovery", "camera_lost")
+            snapshot_before_recovery
+                             callable(n, split, stall, frames), called and
+                             waited for (60 s limit) at every stall BEFORE
+                             recovery starts: the evidence of the stall itself
+            on_event         callable(kind, **attribs), told of the outcome
+                             ("camera_recovery", "camera_lost")
             recover_attempts attempts per stall (default 3, 20 s apart)
         A stall is caught both mid-split (frames stop) and at the split switch
         (split_output() waits for a frame that never comes; the new file is
@@ -677,6 +680,7 @@ class Camera(AbstractCamera):
         time.sleep(1)
         recover_after_s = kwargs.get("recover_after_s")
         on_event = kwargs.get("on_event") or (lambda kind, **attribs: None)
+        snapshot_before_recovery = kwargs.get("snapshot_before_recovery")
         attempts = int(kwargs.get("recover_attempts", 3))
 
         log.info(f"Splits: {no_splits}")
@@ -720,10 +724,19 @@ class Camera(AbstractCamera):
                 if stalled:
                     n_recoveries += 1
                     log.error(f"TS::Camera stall in split {file_no}: {stalled}; recovering")
-                    ## Evidence first (snapshot, thread dump), while the stall is
-                    ## still in place; recovery resets the camera.
-                    on_event("camera_stall", n=n_recoveries, split=file_no, stall=stalled,
-                             frames=getattr(self.cam, "frames", None))
+                    ## 1. Snapshot, explicitly and to completion, while the stall
+                    ##    is still in place (recovery resets the camera). Not left
+                    ##    to any timer. A failed or hung snapshot is logged and
+                    ##    recovery goes ahead.
+                    if snapshot_before_recovery:
+                        try:
+                            _guarded(lambda: snapshot_before_recovery(
+                                         n=n_recoveries, split=file_no, stall=stalled,
+                                         frames=getattr(self.cam, "frames", None)),
+                                     60, "snapshot_before_recovery")
+                        except Exception as e:
+                            log.error(f"TS::Camera stall snapshot failed: {type(e).__name__}: {e}")
+                    ## 2. Recover.
                     ok = False
                     for attempt in range(1, attempts + 1):
                         t0 = time.monotonic()

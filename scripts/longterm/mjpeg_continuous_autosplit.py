@@ -117,15 +117,17 @@ def filename_fn(split_no):
 
 
 
+def _stall_snapshot(n, **attribs):
+	"""Called by the camera's split loop at a stall, before it recovers: the
+	camera_stall event with libcamera's reason, a snapshot of the machine and
+	the thread dump. AI generated (Claude), 2026-12."""
+	_evidence(Experiment.current, "camera_stall", n, **attribs)
+
+
 def _cam_event(kind, **attribs):
-	"""From the camera's split loop: camera_stall (before recovery: the full
-	evidence, snapshot and thread dump included), then camera_recovery or
+	"""From the camera's split loop, after a stall: camera_recovery or
 	camera_lost (an event, a note, a save). AI generated (Claude), 2026-12."""
 	exp = Experiment.current
-	if kind == "camera_stall":
-		n = attribs.pop("n")
-		_evidence(exp, "camera_stall", n, **attribs)
-		return
 	try:
 		exp.log_event(kind, attribs=attribs)
 		exp.note(f"{kind} #{attribs.get('n')} in split {attribs.get('split')}: "
@@ -150,6 +152,7 @@ def capture():
 	scope.cam.read(exp.attribs["camera_mode"], filename_fn, no_splits=exp.attribs["no_chunks"], tsec=exp.attribs["chunk_size_sec"], 
 					show_preview=False, quality=exp.attribs["quality"],
 					recover_after_s=exp.attribs.get("recover_after_s"),  # AI generated (Claude), 2026-12
+					snapshot_before_recovery=_stall_snapshot,
 					on_event=_cam_event)
 
 	## Experiment is finishing - therefore sync the whole directory
