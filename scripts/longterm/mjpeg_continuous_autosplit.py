@@ -142,6 +142,10 @@ def capture():
 ##   camera_stall    the camera delivers no frame for stall_s, or
 ##   output_stall    frames keep arriving but the split file stops growing for
 ##                   output_stall_s -- the encoder/output side, not the camera.
+## Each stall snapshot includes every thread's state, wait channel and Python
+## stack (and a py-spy dump where py-spy and passwordless sudo exist), and
+##   threads.log     the same thread dump at the start and every threads_s
+##                   (10 min, one per split): a baseline to compare a hang with.
 ## The acquisition itself is unchanged.
 
 import csv
@@ -150,7 +154,7 @@ import re
 import subprocess
 import threading
 
-from detectors.cameras.camlogs import CameraLogs, csi_irq
+from detectors.cameras.camlogs import CameraLogs, csi_irq, thread_dump
 
 global _logs, _watcher, _watch_stop
 _logs, _watcher, _watch_stop = None, None, threading.Event()
@@ -200,8 +204,20 @@ def _evidence(exp, kind, n, **attribs):
 				title="run evidence"))
 
 
-def _watch(exp, scope, period=1.0, stall_s=5.0, output_stall_s=30.0):
+def _dump_threads(path):
+	"""Append one thread dump (a few ms of /proc reads) to threads.log."""
+	try:
+		with open(path, "a") as f:
+			f.write("\n" + "=" * 72 + "\n" + thread_dump())
+	except Exception as e:
+		log.error(f"thread dump failed: {type(e).__name__}: {e}")
+
+
+def _watch(exp, scope, period=1.0, stall_s=5.0, output_stall_s=30.0, threads_s=600.0):
 	path = exp.newfile("telemetry.csv", abspath=False)
+	threads_path = exp.newfile("threads.log", abspath=False)
+	_dump_threads(threads_path)
+	t_dump = time.monotonic()
 	n_cam = n_out = 0
 	last_n = last_b = None
 	t_n = t_b = time.monotonic()
@@ -222,6 +238,9 @@ def _watch(exp, scope, period=1.0, stall_s=5.0, output_stall_s=30.0):
 			except OSError:
 				b = None
 			irq, now = csi_irq(), time.monotonic()
+			if now - t_dump >= threads_s:
+				_dump_threads(threads_path)
+				t_dump = now
 			temp = _sys_read("/sys/class/thermal/thermal_zone0/temp")
 			cma = _sys_read("/proc/meminfo", "CmaFree:")
 			try:
