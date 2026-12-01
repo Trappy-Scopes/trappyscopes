@@ -42,6 +42,30 @@ from detectors.cameras.abstractcamera import Camera as AbstractCamera
 from expframework.experiment import Experiment
 
 
+def _guarded(fn, timeout, what):
+    """Run fn on a daemon thread; TimeoutError if it does not return in time.
+    For camera calls that can block forever in a stall (the thread is left
+    behind). AI generated (Claude, Anthropic), 2026-12."""
+    import threading
+    box = {}
+
+    def run():
+        try:
+            box["value"] = fn()
+        except BaseException as e:
+            box["error"] = e
+
+    t = threading.Thread(target=run, daemon=True, name=f"guarded-{what}")
+    t.start()
+    t.join(timeout)
+    if t.is_alive():
+        raise TimeoutError(f"{what} did not return within {timeout} s")
+    if "error" in box:
+        raise box["error"]
+    return box.get("value")
+
+
+
 class JpegEncoderGrayChannel(JpegEncoder):
     """
     Encodes a single colour channel as a grayscale JPEG, discarding the rest.
@@ -625,17 +649,34 @@ class Camera(AbstractCamera):
 
     def __vid_mjpeg_tpts_multi__(self, filename_fn, no_splits=1, tsec=30, show_preview=False, **kwargs):
         """
-        MJPEG encoded video using a software encoder.
-        
+        MJPEG encoded video using a software encoder, split into no_splits
+        files of tsec each.
+
         #video_config = self.cam.create_video_configuration(main={"size": self.config.res})
         #self.cam.configure(self.video_config)
 
         Looks like the encoder can be reused.
+
+        AI generated (Claude, Anthropic), 2026-12 -- stall recovery, opt-in:
+            recover_after_s  no new frame for this long = a stall (None: off,
+                             the old behaviour, where a stall blocks forever)
+            on_event         callable(kind, **attribs), told of every stall and
+                             recovery ("camera_recovery", "camera_lost")
+            recover_attempts attempts per stall (default 3, 20 s apart)
+        A stall is caught both mid-split (frames stop) and at the split switch
+        (split_output() waits for a frame that never comes; the new file is
+        already open, so it stays at 0 bytes). Recovery stops the recording,
+        closes, opens and configures the camera, and records on into the NEXT
+        split index; the stalled split is left partial. Every camera call in
+        recovery has a timeout. If all attempts fail, the run ends cleanly.
         """
         #log.info("Reopening camera...")
         #self.open()
         #self.configure()
         time.sleep(1)
+        recover_after_s = kwargs.get("recover_after_s")
+        on_event = kwargs.get("on_event") or (lambda kind, **attribs: None)
+        attempts = int(kwargs.get("recover_attempts", 3))
 
         log.info(f"Splits: {no_splits}")
         if show_preview:
@@ -645,31 +686,123 @@ class Camera(AbstractCamera):
         log.info("Beginning recording...")
         self.cam.start_recording(encoder, output)
         log.info("Beginning splitting...")
+        n_recoveries = 0
         try:
             for file_no in range(no_splits):
                 
                 ## Genrate splitname
                 filename = filename_fn(file_no)
                 tpts_filename = filename.replace(".mjpeg", ".tpts")
-                output.split_output(FileOutput(filename, pts=tpts_filename), wait_for_keyframe=False)
+                stalled = None
+                if recover_after_s:
+                    try:
+                        _guarded(lambda: output.split_output(FileOutput(filename, pts=tpts_filename),
+                                                             wait_for_keyframe=False),
+                                 recover_after_s, "split_output")
+                    except TimeoutError:
+                        stalled = f"split_output waited {recover_after_s} s for a frame"
+                else:
+                    output.split_output(FileOutput(filename, pts=tpts_filename), wait_for_keyframe=False)
                 log.info(f"Acquiring: {filename}")
-                if not self.is_open():
+                if not stalled and not self.is_open():
                     self.close()
                     self.open()
                     self.configure()
                     log.error("[red]Opps Camera fried! Reopening camera")
 
                 ## Wait for the recording time
-                precise_sleep(tsec)
+                if not stalled:
+                    if recover_after_s:
+                        stalled = self._wait_frames(tsec, recover_after_s)
+                    else:
+                        precise_sleep(tsec)
+                if stalled:
+                    n_recoveries += 1
+                    log.error(f"TS::Camera stall in split {file_no}: {stalled}; recovering")
+                    ok = False
+                    for attempt in range(1, attempts + 1):
+                        t0 = time.monotonic()
+                        encoder, output, ok, steps = self._recover()
+                        on_event("camera_recovery", n=n_recoveries, split=file_no,
+                                 next_split=file_no + 1, stall=stalled, attempt=attempt,
+                                 recovered=ok, recover_s=round(time.monotonic() - t0, 2),
+                                 steps=steps)
+                        if ok:
+                            break
+                        time.sleep(20)
+                    if not ok:
+                        on_event("camera_lost", n=n_recoveries, split=file_no, stall=stalled)
+                        log.error("TS::Camera not recovered; ending the recording")
+                        break
                 gc.collect()      
         ## Stop
         except KeyboardInterrupt:
             print("Recording interrupted!")
         
         finally:    
-            self.cam.stop_recording() 
+            if recover_after_s:
+                try:
+                    _guarded(self.cam.stop_recording, 15, "stop_recording")
+                except Exception as e:
+                    log.error(f"TS::Camera stop_recording at the end: {e}")
+            else:
+                self.cam.stop_recording() 
             if show_preview:
                 self.cam.stop_preview()
-            self.close()
+            try:
+                _guarded(self.close, 15, "close") if recover_after_s else self.close()
+            except Exception as e:
+                log.error(f"TS::Camera close at the end: {e}")
             gc.collect()
+
+    def _wait_frames(self, tsec, recover_after_s):
+        """Wait tsec, checking every second that frames still arrive. Returns
+        None, or a description of the stall once no frame came for
+        recover_after_s. AI generated (Claude, Anthropic), 2026-12."""
+        deadline = time.monotonic() + tsec
+        last, t_last = getattr(self.cam, "frames", None), time.monotonic()
+        while True:
+            now = time.monotonic()
+            if now >= deadline:
+                return None
+            time.sleep(min(1.0, deadline - now))
+            n, now = getattr(self.cam, "frames", None), time.monotonic()
+            if n != last:
+                last, t_last = n, now
+            elif now - t_last >= recover_after_s:
+                return f"no new frame for {recover_after_s} s (frames stuck at {n})"
+
+    def _recover(self):
+        """stop_recording -> close -> open -> configure -> start_recording into a
+        fresh encoder and SplittableOutput. Returns (encoder, output, ok, steps).
+        AI generated (Claude, Anthropic), 2026-12."""
+        steps = []
+        for what, fn, timeout in (("stop_recording", lambda: self.cam.stop_recording(), 15),
+                                  ("close", self.close, 15)):
+            try:
+                _guarded(fn, timeout, what)
+                steps.append(what)
+            except Exception as e:
+                steps.append(f"{what} failed: {type(e).__name__}: {e}")
+        encoder = output = None
+        try:
+            _guarded(self.open, 30, "open")
+            steps.append("open")
+            _guarded(self.configure, 15, "configure")
+            steps.append("configure")
+            encoder = JpegEncoderGrayRedCh(q=self.options["quality"], num_threads=4)
+            output = SplittableOutput(output=FileOutput("prerec.mjpeg", pts="prerec.tpts"))
+            _guarded(lambda: self.cam.start_recording(encoder, output), 15, "start_recording")
+            steps.append("start_recording")
+        except Exception as e:
+            steps.append(f"failed: {type(e).__name__}: {e}")
+            return encoder, output, False, steps
+        start, t0 = getattr(self.cam, "frames", 0), time.monotonic()
+        while time.monotonic() - t0 < 5:
+            time.sleep(0.2)
+            if getattr(self.cam, "frames", 0) != start:
+                steps.append("frames resumed")
+                return encoder, output, True, steps
+        steps.append("no frames within 5 s")
+        return encoder, output, False, steps
 
