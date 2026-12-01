@@ -131,6 +131,9 @@ def thread_dump(py_spy=False):
         out.append("".join(traceback.format_stack(frame)).rstrip())
     if py_spy:
         exe = shutil.which("py-spy")
+        here = os.path.join(os.path.dirname(sys.executable), "py-spy")
+        if exe is None and os.path.exists(here):    # venv not on PATH
+            exe = here
         if exe is None:
             out.append("\n--- py-spy: not installed (pip install py-spy) ---")
         else:
