@@ -660,8 +660,9 @@ class Camera(AbstractCamera):
         AI generated (Claude, Anthropic), 2026-12 -- stall recovery, opt-in:
             recover_after_s  no new frame for this long = a stall (None: off,
                              the old behaviour, where a stall blocks forever)
-            on_event         callable(kind, **attribs), told of every stall and
-                             recovery ("camera_recovery", "camera_lost")
+            on_event         callable(kind, **attribs), told of every stall
+                             before recovery ("camera_stall"), then of the
+                             outcome ("camera_recovery", "camera_lost")
             recover_attempts attempts per stall (default 3, 20 s apart)
         A stall is caught both mid-split (frames stop) and at the split switch
         (split_output() waits for a frame that never comes; the new file is
@@ -719,6 +720,10 @@ class Camera(AbstractCamera):
                 if stalled:
                     n_recoveries += 1
                     log.error(f"TS::Camera stall in split {file_no}: {stalled}; recovering")
+                    ## Evidence first (snapshot, thread dump), while the stall is
+                    ## still in place; recovery resets the camera.
+                    on_event("camera_stall", n=n_recoveries, split=file_no, stall=stalled,
+                             frames=getattr(self.cam, "frames", None))
                     ok = False
                     for attempt in range(1, attempts + 1):
                         t0 = time.monotonic()
