@@ -89,6 +89,56 @@ def _run(cmd, timeout=10):
         return f"<{type(e).__name__}: {e}>"
 
 
+def thread_dump(py_spy=False):
+    """Every thread of this process, as text: kernel state and wait channel
+    for all threads (libcamera's C++ threads included), the kernel stack where
+    readable (root only), and the Python stack of each Python thread. Cheap
+    (reads /proc, a few ms), so it can run periodically. With py_spy=True also
+    runs `py-spy dump` from outside the process (needs py-spy and passwordless
+    sudo; skipped otherwise, never blocks more than 20 s).
+
+    Reading a hang: a thread in D with a vb2_/v4l2_m2m/bcm2835_isp/vchiq wait
+    channel is a camera/VideoCore stall; every thread in S on futex_wait with a
+    Python stack in Event.wait (split_output) is a dead output thread."""
+    import traceback
+    pid, out = os.getpid(), []
+    out.append(f"pid {pid}, {datetime.datetime.now()}")
+    out.append(f"{'tid':>8} {'state':5} {'wchan':28} name")
+    for tid in sorted(os.listdir(f"/proc/{pid}/task"), key=int):
+        base = f"/proc/{pid}/task/{tid}"
+        try:
+            stat = open(f"{base}/stat").read()
+            state = stat[stat.rindex(")") + 2:].split()[0]
+            name = stat[stat.index("(") + 1:stat.rindex(")")]
+        except Exception:
+            continue
+        try:
+            wchan = open(f"{base}/wchan").read().strip() or "-"
+        except Exception:
+            wchan = "?"
+        out.append(f"{tid:>8} {state:5} {wchan:28} {name}")
+        if state == "D":
+            try:
+                out.append("         kernel stack:\n" + "".join(
+                    "           " + l for l in open(f"{base}/stack")))
+            except Exception:
+                out.append("         kernel stack: unreadable (needs root)")
+    names = {t.ident: t.name for t in threading.enumerate()}
+    natives = {t.ident: getattr(t, "native_id", None) for t in threading.enumerate()}
+    out.append("\n--- Python stacks ---")
+    for ident, frame in sys._current_frames().items():
+        out.append(f"\n# {names.get(ident, '?')} (tid {natives.get(ident)})")
+        out.append("".join(traceback.format_stack(frame)).rstrip())
+    if py_spy:
+        exe = shutil.which("py-spy")
+        if exe is None:
+            out.append("\n--- py-spy: not installed (pip install py-spy) ---")
+        else:
+            out.append("\n--- py-spy dump --nonblocking ---\n" +
+                       _run(f"sudo -n {exe} dump --nonblocking --pid {pid}", timeout=20))
+    return "\n".join(out) + "\n"
+
+
 class StderrTee:
     """Copy everything written to file descriptor 2 into a file, wall time in
     front of each line, while still passing it to the terminal.
@@ -327,6 +377,10 @@ class CameraLogs:
                         ("meminfo", "grep -iE 'cma|MemAvailable' /proc/meminfo")):
                     f.write(f"\n===== {title} =====\n{_run(cmd)}")
                 f.write(f"\n===== libcamera ({self.libcamera_path}) =====\n{self.tail(40)}")
+                try:
+                    f.write(f"\n===== threads =====\n{thread_dump(py_spy=True)}")
+                except Exception as e:
+                    f.write(f"\n===== threads =====\n<{type(e).__name__}: {e}>\n")
             return path
         except Exception:
             return None
