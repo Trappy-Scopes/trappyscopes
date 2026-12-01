@@ -52,6 +52,10 @@ def populate_exp():
 	exp.attribs["camera_mode"] = "vid_mjpeg_tpts_multi"
 	exp.attribs["group"] = "red_light"
 	exp.attribs["sync_files"] = True
+	## AI generated (Claude), 2026-12: no frame for this long = a stall; the
+	## camera is closed, reopened and reconfigured and recording goes on into
+	## the next split (the stalled one stays partial). None turns it off.
+	exp.attribs["recover_after_s"] = 30
 	print(Panel(Pretty(exp.attribs), title="Experiment Attributes"))
 
 
@@ -111,6 +115,23 @@ def filename_fn(split_no):
 
 
 
+def _cam_event(kind, **attribs):
+	"""camera_recovery / camera_lost from the camera's split loop: an event, a
+	note, a save. AI generated (Claude), 2026-12."""
+	exp = Experiment.current
+	try:
+		exp.log_event(kind, attribs=attribs)
+		exp.note(f"{kind} #{attribs.get('n')} in split {attribs.get('split')}: "
+				 f"{'recovered' if attribs.get('recovered') else 'NOT recovered'} "
+				 f"({attribs.get('stall')})")
+		exp.__save__()
+	except Exception as e:
+		log.error(f"{kind} not logged: {type(e).__name__}: {e}")
+	log.error(f"{kind}: {attribs}")
+	print(Panel(f"[{'green' if attribs.get('recovered') else 'red'}]{kind}: {attribs}",
+				title="camera recovery"))
+
+
 def capture():
 	global exp, scope
 		
@@ -120,7 +141,9 @@ def capture():
 	exp = Experiment.current
 	scope = ScopeAssembly.current
 	scope.cam.read(exp.attribs["camera_mode"], filename_fn, no_splits=exp.attribs["no_chunks"], tsec=exp.attribs["chunk_size_sec"], 
-					show_preview=False, quality=exp.attribs["quality"])
+					show_preview=False, quality=exp.attribs["quality"],
+					recover_after_s=exp.attribs.get("recover_after_s"),  # AI generated (Claude), 2026-12
+					on_event=_cam_event)
 
 	## Experiment is finishing - therefore sync the whole directory
 	
