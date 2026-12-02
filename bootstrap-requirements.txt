@@ -17,3 +17,6 @@ pyyaml==6.0.1
 confuse>=2.0.1,<3.0.0
 gitpython>=3.1.45,<4.0.0
 rich>=14.1.0,<15.0.0
+psutil>=6.0.0,<7.0.0   # launcher/utilities/device_tree.py -> core/idioms/platform.py. Missed
+                       # on the Pi, whose venv sees the system's python3-psutil; an isolated
+                       # venv (Jetson, Mjet 2026-12-02) fails at the menu without it.
