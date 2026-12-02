@@ -165,6 +165,13 @@ def build(config, namespace=None):
 	## in the console rather than in a copy the console never sees.
 	if namespace is None:
 		namespace = {}
+	## AI Generated (2026-12-02) -- the module's own imports first (Experiment,
+	## Protocol, ScopeAssembly, ScriptEngine, intro, ...): build()'s locals()
+	## sweep does not see module-level names, so since the exec() startup was
+	## replaced (Phase 0) the banner's `intro()` and `Experiment(...)` raised
+	## NameError. Locals and user tools below still take precedence.
+	namespace.update({k: v for k, v in globals().items()
+					  if not k.startswith("_") and k != "build"})
 	namespace.update(built)
 	namespace.update({
 		k: v for k, v in vars(useractions).items() if not k.startswith("_")

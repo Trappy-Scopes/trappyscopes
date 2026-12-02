@@ -10,6 +10,7 @@ native:
   - rsync       # config sync (launcher/utilities/sync_config.py, via core/sync.py's sync())
   - cifs-utils  # config sync mounts the share with `sudo mount -t cifs` (core/sync.py)
   - nano        # a simple terminal editor; L4T's minimal image ships only vim
+  - tmux        # long runs survive an SSH disconnect: tmux new -s acq / tmux attach -t acq
   # rclone is deliberately absent: Ubuntu 22.04's apt has 1.53.3, and the SMB
   # experiment sync needs >= 1.60. Install the official arm64 .deb from
   # rclone.org instead (docs/notes/installation.md, Jetson section).
