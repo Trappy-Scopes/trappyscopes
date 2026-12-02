@@ -26,16 +26,30 @@ from hive.assembly import ScopeAssembly
 
 
 class RemotePumpSet:
-	"""PumpSet-shaped facade over the firmware's own pumpset."""
+	"""PumpSet-shaped facade over the firmware's own pumpset.
 
-	def __init__(self, numbers=(1, 2, 3)):
+	device=None talks to scope.pumpset (one pump board on the scope). Give it a
+	SerialMPDevice to bind it to that one board instead -- the pool does, since
+	every pump board has a `pumpset` and the names collide on scope.
+	"""
+
+	def __init__(self, numbers=(1, 2, 3), device=None):
 		self._numbers = list(numbers)
+		self._device = device
+
+	def _dev(self):
+		return self._device if self._device is not None else pump_device("pumpset")
 
 	def _remote(self):
+		if self._device is not None:
+			return self._device.emit_proxy("pumpset")
 		return ScopeAssembly.current.pumpset
 
 	def __getitem__(self, n):
-		return getattr(ScopeAssembly.current, "pump{}".format(n))
+		## By number, through the board's own pumpset. The module-level names
+		## carry a rig tag since pico_firmware 44e4266 (pump1_8ch), so
+		## scope.pump1 no longer exists. AI Generated (Claude), 2026-12-02.
+		return self._dev().emit_proxy("pumpset.get({})".format(int(n)))
 
 	def get(self, n):
 		return self[n] if n in self._numbers else None
@@ -44,14 +58,31 @@ class RemotePumpSet:
 		return sorted(self._numbers)
 
 	## -- the PumpSet surface -------------------------------------------------
-	def command(self, line):
-		return self._remote().command(str(line))
+	def command(self, line, beep_ms=0):
+		"""One wire line. beep_ms > 0 also blips the board's buzzer, in the same
+		round trip (needs the unified pump circuits' beep())."""
+		if not beep_ms:
+			return self._remote().command(str(line))
+		return self._dev()('(pumpset.command("{}"), beep({}))[0]'.format(
+				str(line).replace('"', ""), int(beep_ms)))
 
 	def commands(self, lines):
 		return [self.command(ln) for ln in (lines or [])]
 
-	def stop_all(self):
-		return self._remote().stop_all()
+	def stop_all(self, beep_ms=0):
+		if not beep_ms:
+			return self._remote().stop_all()
+		return self._dev()("(pumpset.stop_all(), beep({}))[0]".format(int(beep_ms)))
+
+	## -- the unified pump circuits' module-level API (pico_firmware 44e4266) ----
+	def beep(self, ms=35):
+		return self._dev()("beep({})".format(int(ms)))
+
+	def set_reverse(self, n, flag=True):
+		return self._dev()("set_reverse({}, {})".format(int(n), bool(flag)))
+
+	def is_reversed(self, n):
+		return self._dev()("is_reversed({})".format(int(n)))
 
 	def set_fast_speed(self, speed):
 		return self._remote().set_fast_speed(speed)
@@ -74,9 +105,19 @@ class RemotePumpSet:
 
 ## ---------------------------------------------------------------- the link
 def pump_device(name="pumpset"):
-	"""The SerialMPDevice behind the pumps, not the proxy."""
-	proxy = getattr(ScopeAssembly.current, name, None)
-	return getattr(proxy, "device", None)
+	"""The SerialMPDevice behind the pumps, not the proxy.
+
+	`name` is either a proxy on scope (the board's "pumpset") or the device's
+	own name in trappyconfig.yaml -- the pool names each board that way, since
+	every pump board has a pumpset and only the last one mounted keeps the name.
+	"""
+	obj = getattr(ScopeAssembly.current, name, None)
+	if obj is None:
+		return None
+	from hive.processorgroups.micropython import MicropythonDevice
+	if isinstance(obj, MicropythonDevice):
+		return obj
+	return getattr(obj, "device", None)
 
 
 def link_check(name="pumpset", verbose=True):

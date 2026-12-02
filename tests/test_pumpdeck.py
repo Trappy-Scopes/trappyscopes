@@ -76,7 +76,7 @@ class Controller(unittest.TestCase):
 
 	def test_labels(self):
 		self.assertEqual([self.ctl.label(t) for t in self.ctl.targets()],
-						 ["P1", "P2", "P3", "P4", "P5+6", "P7+8", "P9 air"])
+						 ["P1", "P2", "P3", "P4", "P5+6", "P7+8", "AIR"])
 
 	def test_power_goes_to_the_bridge(self):
 		self.ctl.toggle_power(6)

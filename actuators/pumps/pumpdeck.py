@@ -74,8 +74,9 @@ def columns(numbers, routes=None):
 
 
 def head_label(target, heads, role=None):
-	label = "P" + "+".join(str(h) for h in heads)
-	return label + " air" if role == "aeration" else label
+	if role == "aeration":
+		return "AIR"
+	return "P" + "+".join(str(h) for h in heads)
 
 
 ## ===================================================================== controller
@@ -92,12 +93,13 @@ class PumpDeck:
 
 	def __init__(self, link, pumpset, numbers, routes=None, roles=None, board=None,
 				 on_command=None, on_marker=None, markers=("BLEACH", "AERATION"),
-				 state_s=STATE_S):
+				 state_s=STATE_S, tags=None):
 		self.link = link
 		self.pumpset = pumpset
 		self.cols = columns(numbers, routes)
 		self.routes = dict(routes or {})
 		self.roles = dict(roles or {})
+		self.tags = dict(tags or {})        ## target -> second label line (board)
 		self.board = board                  ## Dashboard: volume / run-time integrator
 		self.on_command = on_command        ## fn(line) after a line went out
 		self.on_marker = on_marker          ## fn(name, on) -> bool
@@ -152,6 +154,9 @@ class PumpDeck:
 
 	def label(self, target):
 		return head_label(target, self.heads(target), self.roles.get(target))
+
+	def tag(self, target):
+		return self.tags.get(target, "")
 
 	def is_aeration(self, target):
 		return self.roles.get(target) == "aeration"
@@ -522,9 +527,12 @@ def _centred(lines, window, fallback_h=3):
 	render). On one line only the first line shows."""
 	info = getattr(window, "render_info", None) if window is not None else None
 	h = info.window_height if info is not None else fallback_h
+	w = info.window_width if info is not None else 99
 	lines = list(lines)[:max(1, h)]
 	if h <= 1:
 		lines = lines[:1]
+	## a narrow column shows .081 rather than cutting 0.081 to 0.08
+	lines = [ln[1:] if len(ln) > w and ln.startswith("0.") else ln for ln in lines]
 	return [("", "\n" * max(0, (h - len(lines)) // 2) + "\n".join(lines))]
 
 
@@ -534,7 +542,7 @@ def make_view(ctl, title="pumps", banner=""):
 	(get_app, HSplit, VSplit, Window, WindowAlign, FormattedTextControl,
 	 Dimension, Deck, Pad) = _deck_classes()
 	TALL = lambda: Dimension(min=1, preferred=3)
-	CELL = lambda: Dimension(min=5, preferred=11, weight=1)
+	CELL = lambda: Dimension(min=4, preferred=11, weight=1)
 	LABEL_W = 6
 
 	class LivePad(Pad):
@@ -657,10 +665,20 @@ def make_view(ctl, title="pumps", banner=""):
 		def _build(self):
 			targets = self.ctl.targets()
 			rows, grid = [], []
-			rows.append(VSplit([Window(width=LABEL_W, height=1)] + [
-				Window(FormattedTextControl(self.ctl.label(t)), width=CELL(), height=1,
-					   align=WindowAlign.CENTER, style="#d8d8d8 bold") for t in targets],
-				padding=1))
+			tagged = any(self.ctl.tag(t) for t in targets)
+
+			def head(t):
+				holder = []
+				win = Window(FormattedTextControl(lambda: _centred(
+						[self.ctl.label(t), self.ctl.tag(t)] if tagged else [self.ctl.label(t)],
+						holder[0], 2 if tagged else 1)), width=CELL(),
+						height=Dimension(min=1, preferred=2) if tagged else 1,
+						align=WindowAlign.CENTER, style="#d8d8d8 bold")
+				holder.append(win)
+				return win
+
+			rows.append(VSplit([Window(width=LABEL_W, height=1)] + [head(t) for t in targets],
+							   padding=1))
 			for name, make in (("POWER", self._power), ("PULSE", self._pulse),
 							   ("SPD +", lambda t: self._speed(t, True)),
 							   ("SPD -", lambda t: self._speed(t, False))):
@@ -700,3 +718,143 @@ def make_view(ctl, title="pumps", banner=""):
 			return " " + " · ".join(parts) + "  · q exits " + time.strftime("%H:%M:%S")
 
 	return PumpDeckView()
+
+
+## ===================================================================== selection
+def select_pumps(rows, skip=None, air=(), preview=None, title="pumps"):
+	"""The optional screen before the deck: which pumps and air ports are in.
+
+	AI Generated (Claude, Anthropic), 2026-12-02.
+
+	    rows    [{"label": "8ch", "cols": [(1, "1"), ..., (6, "5+6")], "air": True}]
+	    skip    {label: {local targets left out}}   -- the starting choice
+	    air     {labels whose air port has a head}  -- empty = mains
+	    preview fn(skip, air) -> one line: what the deck will be numbered
+
+	Returns {"skip": {...}, "air": [...]} on START DECK, None on Exit / q.
+	One row per board, in mount order; a pad is a channel (a shared pair is one).
+	"""
+	(get_app, HSplit, VSplit, Window, WindowAlign, FormattedTextControl,
+	 Dimension, Deck, Pad) = _deck_classes()
+	skip = dict((k, set(v)) for k, v in (skip or {}).items())
+	air = set(air or ())
+	width = max([len(r["cols"]) for r in rows] or [1])
+	CELL = lambda: Dimension(min=4, preferred=8, weight=1)
+	TALL = lambda: Dimension(min=1, preferred=2)
+	done = {}
+
+	class Toggle(Pad):
+		def __init__(self, deck, name, text, colour, tap, width=None):
+			self._text_fn, self._colour_fn = text, colour
+			super().__init__(deck, name, tap=tap)
+			self.window.height = TALL()
+			self.window.width = width if width is not None else CELL()
+
+		def _text(self):
+			return _centred(str(self.deck.safe(self._text_fn, default="?")).split("\n"),
+							self.window, 2)
+
+		def _style(self):
+			if self.pressed:
+				return FLASH
+			style = self.deck.safe(self._colour_fn, default=_paint(DARK))
+			if get_app().layout.current_window is self.window:
+				style += " underline"
+			return style
+
+		def press(self):
+			if self.tap_fn:
+				self.deck.call(None, self.tap_fn)
+
+		def _down(self):
+			super()._down()
+			self.press()
+
+		def _up(self):
+			self.deck.pointer = "up"
+			self.pressed = False
+
+	class Selector(Deck):
+		def __init__(self):
+			super().__init__(title=title, refresh=0.2, log_lines=1)
+
+		def _pad(self, *a, **kw):
+			return self._keep(Toggle(self, *a, **kw))
+
+		def _flip(self, label, t):
+			s = skip.setdefault(label, set())
+			s.symmetric_difference_update({t})
+			self.log("{} {} {}".format(label, t, "excluded" if t in s else "included"))
+
+		def _flip_air(self, label):
+			air.symmetric_difference_update({label})
+			self.log("air {} {}".format(label, "on" if label in air else "off"))
+
+		def _all(self, on):
+			for r in rows:
+				skip[r["label"]] = set() if on else set(t for t, _ in r["cols"])
+
+		def _mains(self):
+			air.clear()
+			self.log("air: mains")
+
+		def _start(self):
+			done["result"] = {"skip": dict((k, sorted(v)) for k, v in skip.items() if v),
+							  "air": sorted(air)}
+			self._exit()
+
+		def _build(self):
+			out, grid = [], []
+			for r in rows:
+				lab = r["label"]
+				pads = []
+				for t, text in r["cols"]:
+					pads.append(self._pad(
+						"{} {}".format(lab, text),
+						lambda t=t, text=text, lab=lab: "{}\n{}".format(
+							text, "off" if t in skip.get(lab, ()) else "ON"),
+						lambda t=t, lab=lab: _paint(RED_DIM if t in skip.get(lab, ()) else GREEN),
+						lambda t=t, lab=lab: self._flip(lab, t)))
+				cells = [p.window for p in pads] + [Window(width=CELL())
+													 for _ in range(width - len(pads))]
+				if r.get("air"):
+					a = self._pad("{} air".format(lab),
+								  lambda lab=lab: "air\n" + ("ON" if lab in air else "off"),
+								  lambda lab=lab: _paint((0, 60, 255) if lab in air
+														 else _scale((0, 60, 255), 0.18)),
+								  lambda lab=lab: self._flip_air(lab))
+					pads.append(a)
+					cells.append(a.window)
+				else:
+					cells.append(Window(width=CELL()))
+				name = Window(FormattedTextControl(lab), width=6, height=1,
+							  style="#d8d8d8 bold")
+				out.append(VSplit([name] + cells, padding=1))
+				grid.append([p.window for p in pads])
+			out.append(Window(FormattedTextControl(lambda: " deck will show: " + (
+				self.safe(lambda: preview(skip, air), default="?") if preview else "")),
+				height=1, style="#c8c8c8"))
+			bottom = [self._pad("ALL ON", lambda: "ALL ON", lambda: _paint((40, 120, 40)),
+								lambda: self._all(True), width=Dimension(min=6, preferred=10)),
+					  self._pad("ALL OFF", lambda: "ALL OFF", lambda: _paint((110, 30, 30)),
+								lambda: self._all(False), width=Dimension(min=7, preferred=10)),
+					  self._pad("AIR MAINS", lambda: "AIR: MAINS",
+								lambda: _paint((0, 60, 255) if not air else _scale((0, 60, 255), 0.18)),
+								self._mains, width=Dimension(min=10, preferred=12)),
+					  self._pad("START", lambda: "START DECK ▶", lambda: _paint(GREEN),
+								self._start, width=Dimension(min=12, preferred=14)),
+					  self._pad("Exit", lambda: "Exit", lambda: _paint((70, 70, 70), bold=False),
+								self._exit, width=Dimension(min=4, preferred=8))]
+			out.append(VSplit([b.window for b in bottom], padding=1))
+			grid.append([b.window for b in bottom])
+			header = Window(FormattedTextControl(
+				lambda: " {} · SELECT · {} board{} · tap to include / exclude".format(
+					title, len(rows), "s" if len(rows) != 1 else "")),
+				height=1, style="class:header")
+			log_line = Window(FormattedTextControl(self._log_text), height=1)
+			return HSplit([header] + out + [log_line]), grid
+
+	view = Selector()
+	with QuietTerminal(lambda text, level="info": None):
+		view.run()
+	return done.get("result")
