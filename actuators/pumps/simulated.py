@@ -280,10 +280,34 @@ class SimPump():
 
 
 class SimPumpSet():
-	"""Mirrors pico_firmware.actuators.peristaltic.PumpSet."""
+	"""Mirrors pico_firmware.actuators.peristaltic.PumpSet, plus the unified pump
+	circuits' module-level beep / set_reverse / is_reversed (pico_firmware
+	44e4266). buzzer=False behaves like a board with none fitted: beep() is False.
+	"""
 
-	def __init__(self, pumps):
+	def __init__(self, pumps, buzzer=True):
 		self.pumps = pumps
+		self.buzzer = buzzer
+		self.beeps = 0
+
+	def beep(self, ms=35):
+		if not self.buzzer:
+			return False
+		self.beeps += 1
+		return True
+
+	def set_reverse(self, n, flag=True):
+		"""As the firmware: the pump is stopped first, then turned the other way."""
+		pump = self.pumps.get(n)
+		if pump is None:
+			return None
+		pump.stop()
+		pump.dir = -1 if flag else +1
+		return self.is_reversed(n)
+
+	def is_reversed(self, n):
+		pump = self.pumps.get(n)
+		return None if pump is None else pump.dir < 0
 
 	def __getitem__(self, n):
 		return self.pumps[n]
@@ -294,8 +318,10 @@ class SimPumpSet():
 	def numbers(self):
 		return sorted(self.pumps)
 
-	def command(self, line):
+	def command(self, line, beep_ms=0):
 		"""Apply one keypad wire line. Identical semantics to the firmware."""
+		if beep_ms:
+			self.beep(beep_ms)
 		parts = str(line).strip().upper().split()
 		if len(parts) != 4 or parts[0] != "PUMP":
 			return None
@@ -326,7 +352,9 @@ class SimPumpSet():
 	def commands(self, lines):
 		return [self.command(line) for line in (lines or [])]
 
-	def stop_all(self):
+	def stop_all(self, beep_ms=0):
+		if beep_ms:
+			self.beep(beep_ms)
 		for pump in self.pumps.values():
 			pump.stop()
 
