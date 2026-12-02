@@ -157,6 +157,42 @@ class Screen(unittest.TestCase):
 		finally:
 			ctl.stop()
 
+	def _render(self, rows, cols):
+		"""Run the screen in a virtual terminal of rows x cols; return its output."""
+		import io
+		from prompt_toolkit.application import create_app_session
+		from prompt_toolkit.data_structures import Size
+		from prompt_toolkit.input import create_pipe_input
+		from prompt_toolkit.output.vt100 import Vt100_Output
+		ps, link, ctl = rig()
+		ctl.start()
+		out = io.StringIO()
+		try:
+			with create_pipe_input() as inp, create_app_session(
+					input=inp, output=Vt100_Output(out, lambda: Size(rows=rows, columns=cols),
+												   term="xterm")):
+				view = make_view(ctl, banner="TEST")
+				inp.send_text("q")
+				view.run()
+		finally:
+			ctl.stop()
+		return out.getvalue()
+
+	def test_fits_80x24(self):
+		text = self._render(24, 80)
+		self.assertNotIn("too small", text)
+		self.assertIn("P5+6", text)
+		self.assertIn("STOP ALL", text)
+
+	def test_shrinks_to_50x10(self):
+		self.assertNotIn("too small", self._render(10, 50))
+
+	def test_nine_columns_fit_80x24(self):
+		ps, link, ctl = rig(routes={})
+		root, _ = make_view(ctl)._build()
+		self.assertLessEqual(root.preferred_width(80).min, 80)
+		self.assertLessEqual(root.preferred_height(80, 24).preferred, 24)
+
 
 if __name__ == "__main__":
 	unittest.main()

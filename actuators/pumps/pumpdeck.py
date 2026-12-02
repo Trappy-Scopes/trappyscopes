@@ -11,8 +11,10 @@ Written by Claude (Anthropic), 2026-12-02, for the 8+1 pump set
 	SPEED +   +5 % of the slow band          press steps once, hold repeats
 	SPEED -   -5 %                           (0.45 s, then every 0.09 s)
 	now       live unit speed
-	vol       delivered ml, or run time when the pump has no calibration
 	[BLEACH] [AERATION]          [STOP ALL] [Exit]
+
+Fits 80x24 at full size. Pads shrink from 3 lines to 1 on a smaller terminal,
+so it never refuses to draw ("Window too small") down to about 50x10.
 
 One column per H-BRIDGE, not per pump number. Under the 1 Dec wiring patch
 pumps 5 and 7 are aliases of 6 and 8 (two heads on one bridge), so the deck
@@ -431,23 +433,39 @@ def open_deck(ctl, title="pumps", banner=""):
 		ctl.stop()
 
 
+def _centred(lines, window, fallback_h=3):
+	"""Lines centred vertically in `window`'s current height (from its last
+	render). On one line only the first line shows."""
+	info = getattr(window, "render_info", None) if window is not None else None
+	h = info.window_height if info is not None else fallback_h
+	lines = list(lines)[:max(1, h)]
+	if h <= 1:
+		lines = lines[:1]
+	return [("", "\n" * max(0, (h - len(lines)) // 2) + "\n".join(lines))]
+
+
 def make_view(ctl, title="pumps", banner=""):
+	"""The screen. Fits 80x24 at full size; every pad shrinks from 3 lines to 1,
+	so it still draws on a terminal as small as about 50x10."""
 	(get_app, HSplit, VSplit, Window, WindowAlign, FormattedTextControl,
 	 Dimension, Deck, Pad) = _deck_classes()
+	TALL = lambda: Dimension(min=1, preferred=3)
+	CELL = lambda: Dimension(min=5, preferred=11, weight=1)
+	LABEL_W = 6
 
 	class LivePad(Pad):
 		"""A Pad whose text and colour follow the pumps. Fires on press, like a
-		keypad button; a held pad with a hold action repeats until release."""
+		keypad button; a pad with a hold action repeats until release."""
 
 		def __init__(self, deck, name, text, colour, tap, hold=None, width=None):
 			self._text_fn, self._colour_fn = text, colour
 			super().__init__(deck, name, tap=tap, hold=hold)
-			if width is not None:
-				self.window.width = width
+			self.window.height = TALL()
+			self.window.width = width if width is not None else CELL()
 
 		def _text(self):
 			lines = str(self.deck.safe(self._text_fn, default="?")).split("\n")
-			return [("", "\n" + "\n".join(lines[:2]))]
+			return _centred(lines, self.window)
 
 		def _style(self):
 			if self.pressed:
@@ -471,26 +489,30 @@ def make_view(ctl, title="pumps", banner=""):
 			if self.deck.held is self:
 				self.deck.held = None
 
+	def label(text, tall=True):
+		holder = []
+		win = Window(FormattedTextControl(lambda: _centred([text], holder[0], 3 if tall else 1)),
+					 width=LABEL_W, height=TALL() if tall else 1, style="#9a9a9a")
+		holder.append(win)
+		return win
+
 	class PumpDeckView(Deck):
 		def __init__(self):
 			super().__init__(title=title, hold_delay=0.45, tick=0.09, hold_limit=2.5,
-							 refresh=0.1, log_lines=3)
+							 refresh=0.1, log_lines=1)
 			self.ctl = ctl
 			self.banner = banner
 			ctl.on_log = self.log
 
-		## -- pads ------------------------------------------------------------
 		def _pad(self, name, text, colour, tap, hold=None, width=None):
 			return self._keep(LivePad(self, name, text, colour, tap, hold, width))
 
 		def _power(self, t):
 			c = self.ctl
-			return self._pad(
-				"POWER P{}".format(t),
-				lambda: "{}\nfast {:.2f}".format("ON" if c.is_fast(t) else "off",
-												 float(c.state(t).get("fast_speed") or 0)),
-				lambda: _paint(GREEN if c.is_fast(t) else RED_DIM),
-				lambda: c.toggle_power(t))
+			return self._pad("POWER P{}".format(t),
+							 lambda: "ON" if c.is_fast(t) else "off",
+							 lambda: _paint(GREEN if c.is_fast(t) else RED_DIM),
+							 lambda: c.toggle_power(t))
 
 		def _pulse(self, t):
 			c = self.ctl
@@ -509,19 +531,15 @@ def make_view(ctl, title="pumps", banner=""):
 			c = self.ctl
 			limit = SPEED_MAX if up else SPEED_MIN
 			col = UP_COL if up else DOWN_COL
-			arrow = "▲" if up else "▼"
 			act = (lambda: c.speed_up(t)) if up else (lambda: c.speed_down(t))
-
-			def text():
-				return arrow + ("\n" + ("max" if up else "min") if c.percent(t) == limit else "")
 
 			def colour():
 				if c.percent(t) == limit:
 					return _paint(DARK, bold=False)
 				return _paint(_scale(col, 0.85 if c.is_running(t) else 0.25))
 
-			return self._pad("SPEED{} P{}".format("+" if up else "-", t), text, colour,
-							 act, hold=act)
+			return self._pad("SPEED{} P{}".format("+" if up else "-", t),
+							 lambda: "▲" if up else "▼", colour, act, hold=act)
 
 		def _marker(self, name):
 			c = self.ctl
@@ -529,61 +547,40 @@ def make_view(ctl, title="pumps", banner=""):
 			return self._pad(name,
 							 lambda: name + (" ●" if c.markers.get(name) else ""),
 							 lambda: _paint(lit if c.markers.get(name) else _scale(lit, 0.18)),
-							 lambda: c.toggle_marker(name), width=Dimension.exact(14))
+							 lambda: c.toggle_marker(name), width=Dimension(min=6, preferred=12))
 
-		## -- layout ------------------------------------------------------------
 		def _build(self):
-			cell = lambda: Dimension(min=7, preferred=11, weight=1)
-			label_w = 8
 			targets = self.ctl.targets()
-
-			def label(text, height=3):
-				return Window(FormattedTextControl(("\n" if height == 3 else "") + text),
-							  width=label_w, height=height, style="#9a9a9a")
-
-			def readout(fn):
-				return Window(FormattedTextControl(lambda: self.safe(fn, default="?")),
-							  width=cell(), height=1, align=WindowAlign.CENTER, style="#c8c8c8")
-
-			body, grid = [], []
-			body.append(VSplit([label("", 1)] + [
-				Window(FormattedTextControl(self.ctl.label(t)), width=cell(), height=1,
+			rows, grid = [], []
+			rows.append(VSplit([Window(width=LABEL_W, height=1)] + [
+				Window(FormattedTextControl(self.ctl.label(t)), width=CELL(), height=1,
 					   align=WindowAlign.CENTER, style="#d8d8d8 bold") for t in targets],
 				padding=1))
-			rows = (("POWER", self._power), ("PULSE", self._pulse),
-					("SPEED +", lambda t: self._speed(t, True)),
-					("SPEED -", lambda t: self._speed(t, False)))
-			for name, make in rows:
+			for name, make in (("POWER", self._power), ("PULSE", self._pulse),
+							   ("SPD +", lambda t: self._speed(t, True)),
+							   ("SPD -", lambda t: self._speed(t, False))):
 				pads = [make(t) for t in targets]
-				for p in pads:
-					p.window.width = cell()
-				body.append(VSplit([label(name)] + [p.window for p in pads], padding=1))
+				rows.append(VSplit([label(name)] + [p.window for p in pads], padding=1))
 				grid.append([p.window for p in pads])
-			body.append(Window(height=1))
-			for name, fn in (("now", self.ctl.now_text), ("vol", self.ctl.volume_text)):
-				body.append(VSplit([label(name, 1)] + [readout(lambda t=t, fn=fn: fn(t))
-													   for t in targets], padding=1))
-			body.append(Window(height=1))
+			rows.append(VSplit([label("now", tall=False)] + [
+				Window(FormattedTextControl(lambda t=t: self.safe(lambda: self.ctl.now_text(t),
+																	default="?")),
+					   width=CELL(), height=1, align=WindowAlign.CENTER, style="#c8c8c8")
+				for t in targets], padding=1))
 
 			bottom = [self._marker(m) for m in self.ctl.markers]
 			stop = self._pad("STOP ALL", lambda: "STOP ALL", lambda: _paint((200, 20, 20)),
-							 self.ctl.stop_all, width=Dimension.exact(14))
+							 self.ctl.stop_all, width=Dimension(min=8, preferred=12))
 			leave = self._pad("Exit", lambda: "Exit", lambda: _paint((70, 70, 70), bold=False),
-							  self._exit, width=Dimension.exact(8))
-			body.append(VSplit([Window(width=label_w)] + [p.window for p in bottom] +
+							  self._exit, width=Dimension(min=4, preferred=8))
+			rows.append(VSplit([Window(width=LABEL_W)] + [p.window for p in bottom] +
 							   [Window()] + [stop.window, leave.window], padding=1))
 			grid.append([p.window for p in bottom] + [stop.window, leave.window])
 
 			header = Window(FormattedTextControl(self._header_text), height=1,
 							style="class:header")
-			footer = Window(FormattedTextControl(
-				" tap a pad · hold ▲▼ to repeat · arrows + Enter · q exits, pumps keep running"),
-				height=1, style="class:footer")
-			root = HSplit([header] + body + [
-				Window(height=1, char="─", style="class:rule"),
-				Window(FormattedTextControl(self._log_text), height=self.log_lines),
-				footer])
-			return root, grid
+			log_line = Window(FormattedTextControl(self._log_text), height=1)
+			return HSplit([header] + rows + [log_line]), grid
 
 		def _header_text(self):
 			c = self.ctl
@@ -591,9 +588,10 @@ def make_view(ctl, title="pumps", banner=""):
 			if self.banner:
 				parts.append(self.banner)
 			parts.append(self.safe(c.link.summary, default="link ?"))
-			parts.append("STALE {:.0f}s".format(c.age()) if c.stale() else "state ok")
+			if c.stale():
+				parts.append("STALE {:.0f}s".format(c.age()))
 			if c.pending():
 				parts.append("{} queued".format(c.pending()))
-			return " " + " · ".join(parts) + "    " + time.strftime("%H:%M:%S")
+			return " " + " · ".join(parts) + "  · q exits " + time.strftime("%H:%M:%S")
 
 	return PumpDeckView()
