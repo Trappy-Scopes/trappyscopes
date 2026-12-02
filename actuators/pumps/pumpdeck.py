@@ -42,7 +42,11 @@ Wire lines are the keypad's own ("PUMP 6 POWER ON"), so the board, the
 keypress record and everything downstream see exactly what the keypad sent.
 """
 
+import io
+import logging
 import logging as log
+import re
+import sys
 import threading
 import time
 
@@ -412,6 +416,86 @@ def _blink_on():
 	return int(time.monotonic() * 1000 // BLINK_MS) % 2 == 0
 
 
+## ===================================================================== quiet terminal
+## While the deck owns the terminal, anything else printed to it -- print(), a
+## log handler writing to the console, a library's warning -- would scroll the
+## screen away. So for as long as the deck is open every such line goes to the
+## deck's log strip instead, and the terminal is handed back untouched on exit.
+
+_ANSI = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+_quiet = threading.local()          ## set while the deck itself is logging
+
+
+class _Sink(io.TextIOBase):
+	"""Stands in for stdout / stderr: complete lines go to push(line, level)."""
+
+	def __init__(self, push, level):
+		self._push, self._level, self._buf = push, level, ""
+
+	def writable(self):
+		return True
+
+	def isatty(self):
+		return False
+
+	def write(self, s):
+		s = str(s)
+		self._buf += s
+		while "\n" in self._buf:
+			line, self._buf = self._buf.split("\n", 1)
+			line = _ANSI.sub("", line).strip()
+			if line and not getattr(_quiet, "on", False):
+				self._push(line, self._level)
+		return len(s)
+
+	def flush(self):
+		pass
+
+
+def _console_handlers():
+	"""Logging handlers that write to the terminal (not to a file)."""
+	terminal = [x for x in (sys.stdout, sys.stderr, sys.__stdout__, sys.__stderr__)
+				if x is not None]
+	loggers = [logging.getLogger()] + [l for l in logging.Logger.manager.loggerDict.values()
+									   if isinstance(l, logging.Logger)]
+	out = []
+	for lg in loggers:
+		for h in lg.handlers:
+			if (isinstance(h, logging.StreamHandler) and not isinstance(h, logging.FileHandler)
+					and any(getattr(h, "stream", None) is t for t in terminal)):
+				out.append(h)
+	return out
+
+
+class QuietTerminal:
+	"""with QuietTerminal(push): ... -- terminal output becomes push(line, level)."""
+
+	def __init__(self, push):
+		self._push = push
+
+	def __enter__(self):
+		from prompt_toolkit.application.current import get_app_session
+		get_app_session().output            ## bind the screen to the real terminal first
+		self._saved = (sys.stdout, sys.stderr)
+		out, err = _Sink(self._push, "info"), _Sink(self._push, "error")
+		self._handlers = []
+		for h in _console_handlers():
+			old = h.stream
+			h.setStream(err if old in (sys.stderr, sys.__stderr__) else out)
+			self._handlers.append((h, old))
+		sys.stdout, sys.stderr = out, err
+		return self
+
+	def __exit__(self, *exc):
+		sys.stdout, sys.stderr = self._saved
+		for h, old in self._handlers:
+			try:
+				h.setStream(old)
+			except Exception:
+				pass
+		return False
+
+
 def _deck_classes():
 	"""Import prompt_toolkit only when a screen is opened, so the controller and
 	its tests run where prompt_toolkit is absent."""
@@ -503,6 +587,27 @@ def make_view(ctl, title="pumps", banner=""):
 			self.ctl = ctl
 			self.banner = banner
 			ctl.on_log = self.log
+
+		## -- the log strip ------------------------------------------------------
+		def echo(self, text, level="info"):
+			"""Show a line in the log strip. No logging, so it cannot loop."""
+			self.history.append({"t": round(time.time() - self._t0, 2),
+								 "level": level, "text": str(text)})
+			del self.history[:-200]
+
+		def log(self, text, level="info"):
+			self.echo(text, level)
+			_quiet.on = True                     ## our own record is already shown
+			try:
+				(log.warning if level == "error" else log.debug)(
+						"deck %s: %s", self.title, text)
+			finally:
+				_quiet.on = False
+
+		def run(self):
+			"""The deck, with everything else that prints sent to the log strip."""
+			with QuietTerminal(self.echo):
+				return super().run()
 
 		def _pad(self, name, text, colour, tap, hold=None, width=None):
 			return self._keep(LivePad(self, name, text, colour, tap, hold, width))

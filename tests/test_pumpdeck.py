@@ -187,6 +187,50 @@ class Screen(unittest.TestCase):
 	def test_shrinks_to_50x10(self):
 		self.assertNotIn("too small", self._render(10, 50))
 
+	def test_prints_go_to_the_log_strip_not_the_terminal(self):
+		import io, logging, sys
+		from prompt_toolkit.application import create_app_session
+		from prompt_toolkit.data_structures import Size
+		from prompt_toolkit.input import create_pipe_input
+		from prompt_toolkit.output.vt100 import Vt100_Output
+		terminal = io.StringIO()                 ## what would scroll on screen
+		noisy = logging.getLogger("test.noisy")
+		handler = logging.StreamHandler(terminal)
+		noisy.addHandler(handler)
+		ps, link, ctl = rig()
+		real = ctl.toggle_power
+
+		def toggle_and_chatter(t):
+			print("NOISE-PRINT")
+			noisy.warning("NOISE-LOG")
+			return real(t)
+
+		ctl.toggle_power = toggle_and_chatter
+		ctl.start()
+		saved = sys.stdout
+		sys.stdout = terminal
+		try:
+			with create_pipe_input() as inp, create_app_session(
+					input=inp, output=Vt100_Output(io.StringIO(),
+												   lambda: Size(rows=24, columns=80),
+												   term="xterm")):
+				view = make_view(ctl)
+				inp.send_text(" ")               ## POWER P1, which chatters
+				inp.send_text("q")
+				view.run()
+			print("after")                       ## the terminal is handed back
+			noisy.warning("after-log")
+		finally:
+			sys.stdout = saved
+			noisy.removeHandler(handler)
+			ctl.stop()
+		self.assertNotIn("NOISE", terminal.getvalue())
+		self.assertIn("after", terminal.getvalue())
+		self.assertIn("after-log", terminal.getvalue())
+		shown = [e["text"] for e in view.history]
+		self.assertIn("NOISE-PRINT", shown)
+		self.assertIn("NOISE-LOG", shown)
+
 	def test_nine_columns_fit_80x24(self):
 		ps, link, ctl = rig(routes={})
 		root, _ = make_view(ctl)._build()
