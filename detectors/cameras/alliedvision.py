@@ -64,8 +64,33 @@ except ImportError:                     # MJPEG modes need it; the rest do not
 	simplejpeg = None
 
 
+def _gentl_path():
+	"""Make sure GENICAM_GENTL64_PATH is set before Vimba X starts. A login
+	shell sets it from /etc/profile.d (Vimba X's Install_GenTL_Path.sh), but a
+	process started without one (tmux, systemd, cron) does not, and vmbpy then
+	fails with "Encountered an error loading Transport Layers". Falls back to
+	that profile.d file, then to the cti folder of a Vimba X install."""
+	import glob
+	import re
+	if os.environ.get("GENICAM_GENTL64_PATH", "").strip(":"):
+		return os.environ["GENICAM_GENTL64_PATH"]
+	found = []
+	for prof in glob.glob("/etc/profile.d/*GenTL*"):
+		try:
+			found += [p for p in re.findall(r'"([^"]+/cti)"', open(prof).read()) if os.path.isdir(p)]
+		except OSError:
+			pass
+	if not found:
+		found = sorted(glob.glob("/opt/VimbaX*/cti") + glob.glob(os.path.expanduser("~/*/VimbaX*/VimbaX_*/cti")))[-1:]
+	if found:
+		os.environ["GENICAM_GENTL64_PATH"] = ":".join(found)
+		log.info(f"TS::Camera::Alvium GENICAM_GENTL64_PATH was unset; using {found}")
+	return os.environ.get("GENICAM_GENTL64_PATH")
+
+
 def _vmbpy():
 	"""Imported lazily, so this module loads (and its tests run) without Vimba X."""
+	_gentl_path()
 	import vmbpy
 	return vmbpy
 
