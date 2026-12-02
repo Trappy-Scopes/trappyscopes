@@ -1,5 +1,4 @@
-# Tier 1a for Jetson. Deliberately thin -- lower confidence here than the
-# Raspberry Pi profile; verify against real hardware before relying on it.
-# Jetson.GPIO is NVIDIA's own official GPIO library (the real Jetson
-# equivalent of RPi.GPIO); left as the one concrete entry.
-Jetson.GPIO>=2.1
+# Tier 1a for Jetson, installed into the venv with uv (Python 3.11, not the
+# system's 3.10 -- see docs/notes/installation.md, Jetson section).
+Jetson.GPIO>=2.1   # NVIDIA's GPIO library; the udev rule and gpio group ship with L4T
+numpy==1.26.4      # same lock as the Pi profile

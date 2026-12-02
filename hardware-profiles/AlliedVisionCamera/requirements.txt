@@ -1,0 +1,4 @@
+# The Python API for Vimba X. The PyPI wheel bundles VmbC but no transport
+# layers: those come from the Vimba X install (manual, see system.yaml).
+# Same lock as pyproject.toml's AlliedVisionCamera extra; change both together.
+vmbpy==1.2.3

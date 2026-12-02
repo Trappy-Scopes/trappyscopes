@@ -1,0 +1,13 @@
+# Nothing apt/brew/conda can install. Vimba X itself is a tarball from Allied
+# Vision (not in apt, pip or conda), installed by hand into /opt:
+#
+#   tar -xzf VimbaX_Setup-<ver>-Linux_ARM64.tar.gz -C /opt
+#   sudo /opt/VimbaX_<ver>/cti/Install_GenTL_Path.sh     # sets GENICAM_GENTL64_PATH
+#
+# USB cameras also need a larger usbfs buffer: usbcore.usbfs_memory_mb=1000 on
+# the kernel command line (Jetson: /boot/extlinux/extlinux.conf). See
+# docs/notes/installation.md.
+
+native: []
+apt_only: []
+conda_forge: []

@@ -52,6 +52,9 @@ dependencies = [
 # (python3-picamera2=0.3.31-1), not from here; this extra records the same lock
 # for pip-only setups. See docs/notes/hardware_profiles.md.
 raspberrypi = ["picamera2==0.3.31"]
+# Allied Vision cameras (Vimba X): the same lock as
+# hardware-profiles/AlliedVisionCamera/requirements.txt; change both together.
+AlliedVisionCamera = ["vmbpy==1.2.3"]
 
 [project.scripts]
 trappyscope = "launcher:main"

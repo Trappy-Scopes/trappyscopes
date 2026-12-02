@@ -1,0 +1,8 @@
+# Hardware profile: an Allied Vision camera (Vimba X), on any Linux host. It
+# stacks with the board's own profile (jetson, raspberrypi, ...):
+# select_profiles() keeps every profile whose detect succeeds.
+#
+# Applies when Vimba X is installed in /opt, or when a device with Allied
+# Vision's USB vendor ID (1ab2) is plugged in.
+name: AlliedVisionCamera
+detect: "ls -d /opt/VimbaX* >/dev/null 2>&1 || grep -qsx 1ab2 /sys/bus/usb/devices/*/idVendor"

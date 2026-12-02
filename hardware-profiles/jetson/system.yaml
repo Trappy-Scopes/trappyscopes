@@ -1,11 +1,18 @@
-# Tier 1b for Jetson. No apt_only entry here on purpose -- Jetson's camera
-# stack (nvargus/GStreamer-based, not a single apt package the way
-# picamera2 is) needs real-hardware verification before naming a specific
-# package; left out rather than guessed.
+# Tier 1b for Jetson (checked on Mjet: Orin Nano devkit, L4T 36.4.7 / JetPack
+# 6.2, Ubuntu 22.04, December 2026). See core/installer/environment.py for how
+# each list is routed.
+#
+# The camera is not here: an Allied Vision camera has its own profile
+# (hardware-profiles/AlliedVisionCamera/), which stacks with this one.
 
 native:
-  - fim
+  - fim         # terminal image viewer, used by scripts/celltracking, scripts/alignmenttools
+  - rsync       # config sync (launcher/utilities/sync_config.py, via core/sync.py's sync())
+  - cifs-utils  # config sync mounts the share with `sudo mount -t cifs` (core/sync.py)
+  # rclone is deliberately absent: Ubuntu 22.04's apt has 1.53.3, and the SMB
+  # experiment sync needs >= 1.60. Install the official arm64 .deb from
+  # rclone.org instead (docs/notes/installation.md, Jetson section).
 
-conda_forge:
-  - pandoc
-  - graphviz
+apt_only: []
+
+conda_forge: []   # pandoc and graphviz dropped, as on the Pi
