@@ -2,3 +2,5 @@
 # layers: those come from the Vimba X install (manual, see system.yaml).
 # Same lock as pyproject.toml's AlliedVisionCamera extra; change both together.
 vmbpy==1.2.3
+simplejpeg==1.8.1   # MJPEG modes (vid_mjpeg_tpts...), same version as the Pi's apt python3-simplejpeg;
+                    # 20 MP mono at q95: ~146 ms/frame/core, ~27 fps with 4 threads on the Orin Nano
