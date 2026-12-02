@@ -1,0 +1,599 @@
+"""AI Generated -- the pump control deck: the RGB keypad's layout on a touchscreen.
+
+Written by Claude (Anthropic), 2026-12-02, for the 8+1 pump set
+(pico_firmware circuits/8ch_drv8833_pumpctrl.py), which has more pumps than the
+16-pad keypad can address. The screen copies the keypad's structure:
+
+	          P1     P2    ...   P5+6   P7+8   P9 air
+	POWER     fast mode on/off               green on, dim red off
+	PULSE     slow mode on/off               colour climbs with speed; blinks
+	                                         while pulsing, steady if continuous
+	SPEED +   +5 % of the slow band          press steps once, hold repeats
+	SPEED -   -5 %                           (0.45 s, then every 0.09 s)
+	now       live unit speed
+	vol       delivered ml, or run time when the pump has no calibration
+	[BLEACH] [AERATION]          [STOP ALL] [Exit]
+
+One column per H-BRIDGE, not per pump number. Under the 1 Dec wiring patch
+pumps 5 and 7 are aliases of 6 and 8 (two heads on one bridge), so the deck
+shows "P5+6" and "P7+8" and sends their commands to 6 and 8. A screen with
+separate 5 and 6 columns would let two conflicting commands reach one bridge,
+last write wins, no error. When routes() comes back {} the deck has one column
+per pump with no code change.
+
+Two parts:
+
+	PumpDeck      the controller. Cached state, a poller and a command worker.
+	              No UI; testable on its own.
+	PumpDeckView  the screen, built on core.idioms.deck (prompt_toolkit), the
+	              same framework as the Poseidon deck. Mouse and touch work in a
+	              terminal emulator; on the Pi that means the desktop session.
+
+THREADS -- the rule from actuators/pumps/supervisor.py holds here too: nothing on
+the UI thread touches the serial link. A tap only updates a local intent and
+queues a wire line; the worker sends it through LinkSupervisor, and the poller
+reads state at 2 Hz. A held SPEED pad queues one line per repeat, but queued
+SPEED lines for the same pump are merged, so a slow link sends the latest value,
+not the whole backlog. STOP ALL empties the queue first.
+
+Wire lines are the keypad's own ("PUMP 6 POWER ON"), so the board, the
+keypress record and everything downstream see exactly what the keypad sent.
+"""
+
+import logging as log
+import threading
+import time
+
+## Same numbers as the keypad firmware (pimoroni_rgb_sparkly_rainbows_cntlr.py).
+SPEED_STEP = 5
+SPEED_MIN = 5
+SPEED_MAX = 100
+INTENT_S = 2.0          ## an unconfirmed tap overrides the board's state this long
+STATE_S = 0.5           ## pump state poll -- feeds a display, 2 Hz is plenty
+STALE_S = 3.0           ## state older than this is shown as stale
+
+
+def columns(numbers, routes=None):
+	"""[(target, heads)], one per H-bridge, ordered by their lowest pump number.
+
+	columns([1, 2, 5, 6, 9], {5: 6})  ->  [(1, [1]), (2, [2]), (6, [5, 6]), (9, [9])]
+	"""
+	routes = dict(routes or {})
+	heads = {}
+	for n in sorted(numbers):
+		heads.setdefault(routes.get(n, n), set()).add(n)
+	for target in heads:
+		heads[target].add(target)
+	return sorted(((t, sorted(h)) for t, h in heads.items()), key=lambda th: th[1][0])
+
+
+def head_label(target, heads, role=None):
+	label = "P" + "+".join(str(h) for h in heads)
+	return label + " air" if role == "aeration" else label
+
+
+## ===================================================================== controller
+class PumpDeck:
+	"""What the deck shows and what its pads do. No UI in here.
+
+	    ctl = PumpDeck(link, pumpset, numbers=range(1, 10), routes={5: 6, 7: 8},
+	                   roles={9: "aeration"}, board=dashboard,
+	                   on_command=record, on_marker=mark)
+	    ctl.start()            poller + worker threads
+	    ctl.toggle_power(6)    queues "PUMP 6 POWER ON"; returns immediately
+	    ctl.stop()
+	"""
+
+	def __init__(self, link, pumpset, numbers, routes=None, roles=None, board=None,
+				 on_command=None, on_marker=None, markers=("BLEACH", "AERATION"),
+				 state_s=STATE_S):
+		self.link = link
+		self.pumpset = pumpset
+		self.cols = columns(numbers, routes)
+		self.routes = dict(routes or {})
+		self.roles = dict(roles or {})
+		self.board = board                  ## Dashboard: volume / run-time integrator
+		self.on_command = on_command        ## fn(line) after a line went out
+		self.on_marker = on_marker          ## fn(name, on) -> bool
+		self.on_log = None                  ## fn(text, level); the view sets this
+		self.markers = dict((m, False) for m in markers)
+		self.state_s = state_s
+
+		self._heads = dict(self.cols)
+		self._states = {}
+		self._t_state = 0.0
+		self._intent = {}                   ## target -> {key: (value, monotonic)}
+		self._queue = []                    ## [(kind, item)]
+		self._cv = threading.Condition()
+		self._halt = threading.Event()
+		self._threads = []
+		self.sent = 0
+		self.failed = 0
+
+	## ------------------------------------------------------------- lifecycle
+	def start(self):
+		if self.running():
+			return self
+		self._halt.clear()
+		self._threads = [threading.Thread(target=self._poll, name="pumpdeck-poll", daemon=True),
+						 threading.Thread(target=self._work, name="pumpdeck-send", daemon=True)]
+		for t in self._threads:
+			t.start()
+		return self
+
+	def stop(self, timeout=6.0):
+		"""Stop both threads. Lines still queued are sent first (bounded)."""
+		deadline = time.monotonic() + timeout
+		while self.pending() and time.monotonic() < deadline:
+			time.sleep(0.05)
+		self._halt.set()
+		with self._cv:
+			self._cv.notify_all()
+		for t in self._threads:
+			t.join(max(0.1, deadline - time.monotonic()))
+		self._threads = []
+		return not self.pending()
+
+	def running(self):
+		return any(t.is_alive() for t in self._threads)
+
+	## ------------------------------------------------------------- reading
+	def targets(self):
+		return [t for t, _ in self.cols]
+
+	def heads(self, target):
+		return list(self._heads.get(target, [target]))
+
+	def label(self, target):
+		return head_label(target, self.heads(target), self.roles.get(target))
+
+	def is_aeration(self, target):
+		return self.roles.get(target) == "aeration"
+
+	def state(self, target):
+		return self._states.get(target) or {}
+
+	def age(self):
+		return time.monotonic() - self._t_state if self._t_state else float("inf")
+
+	def stale(self):
+		return self.age() > STALE_S
+
+	def pending(self):
+		with self._cv:
+			return len(self._queue)
+
+	def _wanted(self, target, key, live):
+		got = self._intent.get(target, {}).get(key)
+		if got is not None and time.monotonic() - got[1] < INTENT_S:
+			return got[0]
+		return live
+
+	def is_fast(self, target):
+		return bool(self._wanted(target, "fast", self.state(target).get("fast", False)))
+
+	def is_pulse(self, target):
+		return bool(self._wanted(target, "pulse", self.state(target).get("pulse", False)))
+
+	def is_running(self, target):
+		return self.is_fast(target) or self.is_pulse(target)
+
+	def percent(self, target):
+		return int(self._wanted(target, "percent", self.state(target).get("percent", 0)))
+
+	def unit_speed(self, target):
+		"""The slow-mode speed at the current percent, as an absolute unit speed."""
+		lo, hi = (self.state(target).get("slow_limits") or (0.0, 0.0))[:2]
+		return float(lo) + (float(hi) - float(lo)) * self.percent(target) / 100.0
+
+	def now_text(self, target):
+		st = self.state(target)
+		if not st:
+			return "--"
+		text = "{:.3f}".format(float(st.get("speed") or 0.0))
+		if st.get("mode") == "pulse":
+			text += " " + str(st.get("phase", ""))
+		return text
+
+	def volume_text(self, target):
+		"""Delivered ml per head, or seconds run when there is no calibration."""
+		if self.is_aeration(target):
+			return "air"
+		st = self.state(target)
+		times = "{}x".format(len(self.heads(target))) if len(self.heads(target)) > 1 else ""
+		if "volume_ml" in st:                                   ## simulated pumps
+			return "{}{:.2f} ml".format(times, float(st["volume_ml"]))
+		if self.board is not None and target in self.board.calibrated():
+			return "{}{:.2f} ml".format(times, self.board.volumes().get(target, 0.0))
+		if self.board is not None:
+			return "{:.0f} s".format(self.board.runtimes().get(target, 0.0))
+		return "-"
+
+	## ------------------------------------------------------------- pad actions
+	## All of these return at once. They never touch the link.
+	def toggle_power(self, target):
+		on = not self.is_fast(target)
+		self._intend(target, "fast", on)
+		self._send("PUMP {} POWER {}".format(target, "ON" if on else "OFF"))
+		return on
+
+	def toggle_pulse(self, target):
+		on = not self.is_pulse(target)
+		self._intend(target, "pulse", on)
+		self._send("PUMP {} PULSE {}".format(target, "ON" if on else "OFF"))
+		return on
+
+	def nudge(self, target, step):
+		"""Step the slow-band percent. At a limit nothing is sent -- the keypad
+		sends LIMIT there, which the board ignores anyway."""
+		now = self.percent(target)
+		new = max(SPEED_MIN, min(SPEED_MAX, now + step))
+		if new != now:
+			self._intend(target, "percent", new)
+			self._send("PUMP {} SPEED {}".format(target, new))
+		return new
+
+	def speed_up(self, target):
+		return self.nudge(target, SPEED_STEP)
+
+	def speed_down(self, target):
+		return self.nudge(target, -SPEED_STEP)
+
+	def stop_all(self):
+		"""Drop everything queued and stop every pump. Stop wins."""
+		with self._cv:
+			self._queue = [("STOP", None)]
+			self._intent.clear()
+			self._cv.notify()
+
+	def toggle_marker(self, name):
+		on = not self.markers.get(name, False)
+		self.markers[name] = on
+		with self._cv:
+			self._queue.append(("MARK", (name, on)))
+			self._cv.notify()
+		return on
+
+	## ------------------------------------------------------------- internals
+	def _note(self, text, level="info"):
+		if self.on_log is not None:
+			try:
+				self.on_log(text, level)
+				return
+			except Exception:
+				pass
+		(log.warning if level == "error" else log.info)("pumpdeck: %s", text)
+
+	def _intend(self, target, key, value):
+		self._intent.setdefault(target, {})[key] = (value, time.monotonic())
+
+	def _send(self, line):
+		with self._cv:
+			parts = line.split()
+			if parts[2] == "SPEED":
+				for i, (kind, item) in enumerate(self._queue):
+					if kind == "LINE" and item.split()[1:3] == parts[1:3]:
+						self._queue[i] = ("LINE", line)        ## merge: latest wins
+						break
+				else:
+					self._queue.append(("LINE", line))
+			else:
+				self._queue.append(("LINE", line))
+			self._cv.notify()
+
+	def _work(self):
+		while True:
+			with self._cv:
+				while not self._queue and not self._halt.is_set():
+					self._cv.wait(0.5)
+				if not self._queue:
+					return
+				kind, item = self._queue.pop(0)
+			try:
+				if kind == "LINE":
+					self._do_line(item)
+				elif kind == "STOP":
+					self._do_stop()
+				elif kind == "MARK":
+					self._do_mark(*item)
+			except Exception as err:              ## the worker must not die
+				self._note("{}: {}".format(item or kind, err), "error")
+
+	def _do_line(self, line):
+		target = int(line.split()[1])
+		ok, st = self.link.call("command", self.pumpset.command, line)
+		if not ok:
+			self.failed += 1
+			self._note("{} NOT sent -- {}".format(line, self.link.summary()), "error")
+			return
+		self.sent += 1
+		if isinstance(st, dict):
+			states = dict(self._states)
+			for h in self.heads(target):
+				states[h] = st
+			self._states = states
+			self._settle(target, st)
+		heads = self.heads(target)
+		self._note(line + ("   (heads {})".format(", ".join(map(str, heads)))
+						   if len(heads) > 1 else ""))
+		if self.on_command is not None:
+			try:
+				self.on_command(line)
+			except Exception as err:
+				log.debug("pumpdeck on_command failed: %s", err)
+
+	def _settle(self, target, st):
+		"""Forget an intent once the board reports it."""
+		mine = self._intent.get(target, {})
+		for key in list(mine):
+			if st.get(key) == mine[key][0]:
+				del mine[key]
+
+	def _do_stop(self):
+		if self.link.stop_all():
+			self._note("STOP ALL")
+			if self.on_command is not None:
+				try:
+					self.on_command("STOP ALL")
+				except Exception as err:
+					log.debug("pumpdeck on_command failed: %s", err)
+		else:
+			self._note("STOP ALL did not reach the board -- {}".format(
+					self.link.summary()), "error")
+		self.refresh()
+
+	def _do_mark(self, name, on):
+		ok = True
+		if self.on_marker is not None:
+			ok = self.on_marker(name, on)
+		self._note("{} {}".format(name, "start" if on else "end") +
+				   ("" if ok else " (not logged)"), "info" if ok else "error")
+
+	def refresh(self):
+		"""One state read through the link. Only the poller and STOP call this."""
+		st = self.link.state()
+		if st and self.link.fresh(max(1.0, self.state_s * 3)):
+			self._states = dict(st)
+			self._t_state = time.monotonic()
+			if self.board is not None:
+				try:
+					self.board.accrue(st)
+				except Exception as err:
+					log.debug("pumpdeck accrue failed: %s", err)
+		return st
+
+	def _poll(self):
+		while not self._halt.is_set():
+			try:
+				self.refresh()
+			except Exception as err:
+				self._note("state read: {}".format(err), "error")
+			self._halt.wait(self.state_s)
+
+
+## ===================================================================== the screen
+## Colours are the keypad firmware's own (pimoroni_rgb_sparkly_rainbows_cntlr.py).
+GREEN = (0, 255, 40)
+RED_DIM = (71, 0, 0)
+UP_COL = (255, 0, 150)
+DOWN_COL = (255, 110, 0)
+PULSE_LO = (0, 20, 255)
+PULSE_HI = (255, 240, 120)
+DARK = (28, 28, 28)
+FLASH = "bg:#e6e6e6 #000000 bold"
+BLINK_MS = 320
+
+
+def _scale(c, f):
+	f = min(1.0, max(0.0, f))
+	return (int(c[0] * f), int(c[1] * f), int(c[2] * f))
+
+
+def _mix(a, b, t):
+	return tuple(int(a[i] + (b[i] - a[i]) * t) for i in range(3))
+
+
+def _paint(c, bold=True):
+	"""Background colour with readable ink on top of it."""
+	lum = 0.299 * c[0] + 0.587 * c[1] + 0.114 * c[2]
+	ink = "#000000" if lum > 120 else "#e8e8e8"
+	return "bg:#{:02x}{:02x}{:02x} {}{}".format(c[0], c[1], c[2], ink, " bold" if bold else "")
+
+
+def pulse_colour(pct, lit=True):
+	f = (min(SPEED_MAX, max(SPEED_MIN, pct)) - SPEED_MIN) / float(SPEED_MAX - SPEED_MIN)
+	c = _scale(_mix(PULSE_LO, PULSE_HI, f), 0.30 + 0.70 * f)
+	return c if lit else _scale(c, 0.25)      ## the keypad dims to 6 %; text needs more
+
+
+def _blink_on():
+	return int(time.monotonic() * 1000 // BLINK_MS) % 2 == 0
+
+
+def _deck_classes():
+	"""Import prompt_toolkit only when a screen is opened, so the controller and
+	its tests run where prompt_toolkit is absent."""
+	from prompt_toolkit.application.current import get_app
+	from prompt_toolkit.layout.containers import HSplit, VSplit, Window, WindowAlign
+	from prompt_toolkit.layout.controls import FormattedTextControl
+	from prompt_toolkit.layout.dimension import Dimension
+	from core.idioms.deck import Deck, Pad
+	return get_app, HSplit, VSplit, Window, WindowAlign, FormattedTextControl, Dimension, Deck, Pad
+
+
+def open_deck(ctl, title="pumps", banner=""):
+	"""Run the screen until q / Esc / Ctrl-C / Exit. The pumps keep running."""
+	view = make_view(ctl, title=title, banner=banner)
+	ctl.start()
+	try:
+		return view.run()
+	finally:
+		ctl.stop()
+
+
+def make_view(ctl, title="pumps", banner=""):
+	(get_app, HSplit, VSplit, Window, WindowAlign, FormattedTextControl,
+	 Dimension, Deck, Pad) = _deck_classes()
+
+	class LivePad(Pad):
+		"""A Pad whose text and colour follow the pumps. Fires on press, like a
+		keypad button; a held pad with a hold action repeats until release."""
+
+		def __init__(self, deck, name, text, colour, tap, hold=None, width=None):
+			self._text_fn, self._colour_fn = text, colour
+			super().__init__(deck, name, tap=tap, hold=hold)
+			if width is not None:
+				self.window.width = width
+
+		def _text(self):
+			lines = str(self.deck.safe(self._text_fn, default="?")).split("\n")
+			return [("", "\n" + "\n".join(lines[:2]))]
+
+		def _style(self):
+			if self.pressed:
+				return FLASH
+			style = self.deck.safe(self._colour_fn, default=_paint(DARK))
+			if get_app().layout.current_window is self.window:
+				style += " underline"            ## keyboard focus
+			return style
+
+		def press(self):                         ## Enter / Space
+			if self.tap_fn:
+				self.deck.call(None, self.tap_fn)
+
+		def _down(self):
+			super()._down()                      ## starts the hold repeat, if any
+			self.press()
+
+		def _up(self):
+			self.deck.pointer = "up"
+			self.pressed = False
+			if self.deck.held is self:
+				self.deck.held = None
+
+	class PumpDeckView(Deck):
+		def __init__(self):
+			super().__init__(title=title, hold_delay=0.45, tick=0.09, hold_limit=2.5,
+							 refresh=0.1, log_lines=3)
+			self.ctl = ctl
+			self.banner = banner
+			ctl.on_log = self.log
+
+		## -- pads ------------------------------------------------------------
+		def _pad(self, name, text, colour, tap, hold=None, width=None):
+			return self._keep(LivePad(self, name, text, colour, tap, hold, width))
+
+		def _power(self, t):
+			c = self.ctl
+			return self._pad(
+				"POWER P{}".format(t),
+				lambda: "{}\nfast {:.2f}".format("ON" if c.is_fast(t) else "off",
+												 float(c.state(t).get("fast_speed") or 0)),
+				lambda: _paint(GREEN if c.is_fast(t) else RED_DIM),
+				lambda: c.toggle_power(t))
+
+		def _pulse(self, t):
+			c = self.ctl
+
+			def text():
+				second = "cont" if c.state(t).get("continuous") else "{}%".format(c.percent(t))
+				return "{:.3f}\n{}".format(c.unit_speed(t), second)
+
+			def colour():
+				lit = c.is_pulse(t) and (c.state(t).get("continuous") or _blink_on())
+				return _paint(pulse_colour(c.percent(t), lit=lit))
+
+			return self._pad("PULSE P{}".format(t), text, colour, lambda: c.toggle_pulse(t))
+
+		def _speed(self, t, up):
+			c = self.ctl
+			limit = SPEED_MAX if up else SPEED_MIN
+			col = UP_COL if up else DOWN_COL
+			arrow = "▲" if up else "▼"
+			act = (lambda: c.speed_up(t)) if up else (lambda: c.speed_down(t))
+
+			def text():
+				return arrow + ("\n" + ("max" if up else "min") if c.percent(t) == limit else "")
+
+			def colour():
+				if c.percent(t) == limit:
+					return _paint(DARK, bold=False)
+				return _paint(_scale(col, 0.85 if c.is_running(t) else 0.25))
+
+			return self._pad("SPEED{} P{}".format("+" if up else "-", t), text, colour,
+							 act, hold=act)
+
+		def _marker(self, name):
+			c = self.ctl
+			lit = {"BLEACH": (255, 0, 0), "AERATION": (0, 60, 255)}.get(name, (200, 200, 200))
+			return self._pad(name,
+							 lambda: name + (" ●" if c.markers.get(name) else ""),
+							 lambda: _paint(lit if c.markers.get(name) else _scale(lit, 0.18)),
+							 lambda: c.toggle_marker(name), width=Dimension.exact(14))
+
+		## -- layout ------------------------------------------------------------
+		def _build(self):
+			cell = lambda: Dimension(min=7, preferred=11, weight=1)
+			label_w = 8
+			targets = self.ctl.targets()
+
+			def label(text, height=3):
+				return Window(FormattedTextControl(("\n" if height == 3 else "") + text),
+							  width=label_w, height=height, style="#9a9a9a")
+
+			def readout(fn):
+				return Window(FormattedTextControl(lambda: self.safe(fn, default="?")),
+							  width=cell(), height=1, align=WindowAlign.CENTER, style="#c8c8c8")
+
+			body, grid = [], []
+			body.append(VSplit([label("", 1)] + [
+				Window(FormattedTextControl(self.ctl.label(t)), width=cell(), height=1,
+					   align=WindowAlign.CENTER, style="#d8d8d8 bold") for t in targets],
+				padding=1))
+			rows = (("POWER", self._power), ("PULSE", self._pulse),
+					("SPEED +", lambda t: self._speed(t, True)),
+					("SPEED -", lambda t: self._speed(t, False)))
+			for name, make in rows:
+				pads = [make(t) for t in targets]
+				for p in pads:
+					p.window.width = cell()
+				body.append(VSplit([label(name)] + [p.window for p in pads], padding=1))
+				grid.append([p.window for p in pads])
+			body.append(Window(height=1))
+			for name, fn in (("now", self.ctl.now_text), ("vol", self.ctl.volume_text)):
+				body.append(VSplit([label(name, 1)] + [readout(lambda t=t, fn=fn: fn(t))
+													   for t in targets], padding=1))
+			body.append(Window(height=1))
+
+			bottom = [self._marker(m) for m in self.ctl.markers]
+			stop = self._pad("STOP ALL", lambda: "STOP ALL", lambda: _paint((200, 20, 20)),
+							 self.ctl.stop_all, width=Dimension.exact(14))
+			leave = self._pad("Exit", lambda: "Exit", lambda: _paint((70, 70, 70), bold=False),
+							  self._exit, width=Dimension.exact(8))
+			body.append(VSplit([Window(width=label_w)] + [p.window for p in bottom] +
+							   [Window()] + [stop.window, leave.window], padding=1))
+			grid.append([p.window for p in bottom] + [stop.window, leave.window])
+
+			header = Window(FormattedTextControl(self._header_text), height=1,
+							style="class:header")
+			footer = Window(FormattedTextControl(
+				" tap a pad · hold ▲▼ to repeat · arrows + Enter · q exits, pumps keep running"),
+				height=1, style="class:footer")
+			root = HSplit([header] + body + [
+				Window(height=1, char="─", style="class:rule"),
+				Window(FormattedTextControl(self._log_text), height=self.log_lines),
+				footer])
+			return root, grid
+
+		def _header_text(self):
+			c = self.ctl
+			parts = [self.title]
+			if self.banner:
+				parts.append(self.banner)
+			parts.append(self.safe(c.link.summary, default="link ?"))
+			parts.append("STALE {:.0f}s".format(c.age()) if c.stale() else "state ok")
+			if c.pending():
+				parts.append("{} queued".format(c.pending()))
+			return " " + " · ".join(parts) + "    " + time.strftime("%H:%M:%S")
+
+	return PumpDeckView()
