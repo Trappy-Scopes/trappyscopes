@@ -17,6 +17,8 @@ rehearsal twin is scripts/toyexps/pump_deck_test.py.
 	link()           link health;  resume()  leaves a DOWN link and retries
 	envelope()       show it;  set_envelope(6, fast_speed=0.10)  changes it
 	reset_board()    reboot the pump Pico (pumps pause ~3 s, then restore)
+	set_direction()  re-apply REVERSED (pumps 1-8 run the other way); connect()
+	                 does it.  set_direction(())  runs them all forward again
 	bleach_clean()   / media_aeration()  log a marker phase from the console;
 	                 (False) logs its end. Also the BLEACH / AERATION pads.
 
@@ -35,7 +37,9 @@ them running without the host; the host owns the speed envelope and pushes it
 on every connect(); nothing on the screen's thread touches the serial link.
 """
 
+import ast
 import logging as log
+import threading
 import time
 
 from rich.console import Console
@@ -72,6 +76,41 @@ ENVELOPE[9] = {"fast_speed": 1.0, "slow_min": 0.45, "slow_max": 1.0,
 			   ## out). The firmware's own boot value (dfrpump.py) is 0.60.
 			   "slow_speed": 1.0, "continuous": True, "kick": (1.0, 1000)}
 
+## ---------------------------------------------------------------- direction
+## Pumps that run the other way, set from the host -- the firmware is not
+## changed. The firmware always drives "forward", so set_direction() swaps each
+## listed motor's two PWM pins on the board (motor.fwdpin <-> motor.revpin) and
+## re-applies the pump; every later fwd() -- POWER, PULSE, prime -- then drives
+## the other pin. Yatharth, 2 Dec: all eight perfusion heads reversed.
+## It lives in the board's RAM. A board reboot rebuilds the motors forward, and
+## pumps restored from pumpstate.txt run FORWARD until the host applies this
+## again: connect(), reset_board() and every link recovery do. Pump 9 (DFR0523)
+## has no pin pair and is left as it is.
+REVERSED = (1, 2, 3, 4, 5, 6, 7, 8)          ## () runs them all forward again
+
+_DIRECTION_CODE = '''
+def _host_direction(wanted):
+    import machine
+    out, seen = [], []
+    for n, want in wanted.items():
+        p = globals().get("pump%d" % n)
+        m = getattr(p, "motor", None)
+        if m is None or not hasattr(m, "revpin") or m in seen:
+            continue                     ## no pin pair, or an alias already done
+        seen.append(m)
+        if getattr(m, "host_reversed", False) != want:
+            s = machine.disable_irq()
+            m.fwdpin, m.revpin = m.revpin, m.fwdpin
+            m.host_reversed = want
+            machine.enable_irq(s)
+            p.__apply__()
+        if m.host_reversed:
+            out.append(n)
+    return out
+print(repr(_host_direction(WANTED)))
+del _host_direction
+'''
+
 PUMP_NUMBERS = tuple(range(1, 10))
 PUMP_ROLES   = {9: "aeration"}
 
@@ -88,6 +127,7 @@ BOARD   = None                 ## Dashboard: volume / run-time integrator
 DECK    = None                 ## PumpDeck controller
 ROUTES  = {}
 NUMBERS = []                   ## pump numbers the board actually reports
+REVERSED_NOW = []              ## pumps the board last reported reversed
 CONSOLE = Console()
 
 
@@ -120,10 +160,50 @@ def create_exp():
 
 
 def _on_incident(inc):
+	if inc.get("recovered") and DECK is not None:
+		## the board may have rebooted under the link: put the direction back
+		threading.Thread(target=set_direction, daemon=True).start()
 	if exp is None:
 		return
 	exp.logs.setdefault("link_incidents", []).append(inc)
 	del exp.logs["link_incidents"][:-200]
+
+
+def set_direction(reversed_pumps=None):
+	"""Apply REVERSED on the board (or the pumps given; () = all forward).
+	Idempotent. Returns the pumps the board reports reversed, or None."""
+	global REVERSED, REVERSED_NOW
+	if reversed_pumps is not None:
+		REVERSED = tuple(reversed_pumps)
+	dev = pump_device("pumpset")
+	if dev is None or LINK is None:
+		emit("[red]Not connected[/] -- direction not set.")
+		return None
+	rev = set(ROUTES.get(n, n) for n in REVERSED)
+	if 9 in rev:
+		emit("[yellow]Pump 9 (DFR0523) cannot be reversed from here[/] -- left as is.")
+	wanted = dict((t, t in rev) for t in distinct() if t != 9)
+	ok, out = LINK.call("direction", dev.device.exec_,
+						_DIRECTION_CODE.replace("WANTED", repr(wanted)), timeout=10)
+	try:
+		now = sorted(ast.literal_eval(out.decode().strip())) if ok else None
+	except (ValueError, SyntaxError, AttributeError):
+		now = None
+	if now is None:
+		emit("[red]Could not set the pump direction.[/] {}".format(LINK.summary()))
+		return None
+	REVERSED_NOW = now
+	want = sorted(t for t, w in wanted.items() if w)
+	if now != want:
+		emit("[red]Direction mismatch:[/] wanted {} reversed, the board reports {}.".format(
+			want, now))
+	else:
+		emit("[green]Reversed (host):[/] {}".format(
+			", ".join(DECK.label(t) if DECK else "pump{}".format(t) for t in now)
+			or "none -- all forward"))
+	if exp is not None:
+		exp.attribs["reversed"] = list(now)
+	return now
 
 
 def _read_routes():
@@ -176,6 +256,7 @@ def connect(numbers=PUMP_NUMBERS):
 	if exp is not None:
 		exp.attribs["backend"] = "RemotePumpSet"
 		exp.attribs["routes"] = dict(ROUTES)
+	set_direction()
 
 	emit("[bold]Applying speed envelope[/bold]")
 	env.push(ENVELOPE, PUMPSET, LINK, numbers=distinct(), emit=emit)
@@ -345,6 +426,7 @@ def reset_board(wait_s=3.0):
 	ok = hard_reset("pumpset", wait_s=wait_s)
 	if ok and LINK is not None:
 		LINK.resume()
+		set_direction()                 ## the reboot rebuilt the motors forward
 	return ok
 
 
@@ -361,6 +443,7 @@ def status():
 	CONSOLE.print(BOARD.table(dict((n, states[n]) for n in distinct() if n in states)))
 	if ROUTES:
 		emit("[dim]shared bridges: {}[/dim]".format(ROUTES))
+	emit("[dim]reversed (host): {}[/dim]".format(REVERSED_NOW or "none"))
 	emit(LINK.summary())
 	return states
 
