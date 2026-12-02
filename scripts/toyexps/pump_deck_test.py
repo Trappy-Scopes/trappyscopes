@@ -34,10 +34,10 @@ from actuators.pumps.dashboard import Dashboard
 from actuators.pumps.supervisor import LinkSupervisor
 from actuators.pumps.pumpdeck import PumpDeck, open_deck, columns
 
-## Kept in step with ENVELOPE in pump_deck_control.py (pumps 1-8: the 8ch
-## firmware defaults; pump 9: the DFR0523).
-SIM_PERFUSION = dict(fast_speed=0.12, slow_min=0.03, slow_max=0.20,
-					 pulse_on_s=5, pulse_off_s=55, continuous=False, slow_speed=0.083)
+## Kept in step with ENVELOPE in pump_deck_control.py (pumps 1-8: fast 0.5,
+## pulse 0.081; pump 9: the DFR0523).
+SIM_PERFUSION = dict(fast_speed=0.5, slow_min=0.03, slow_max=0.20,
+					 pulse_on_s=5, pulse_off_s=55, continuous=False, slow_speed=0.081)
 SIM_AERATION = dict(fast_speed=1.0, slow_min=0.45, slow_max=1.0,
 					continuous=True, slow_speed=1.0)
 ## Made-up head-to-head spread, ml/min at unit speed 1.0, so the volumes differ.

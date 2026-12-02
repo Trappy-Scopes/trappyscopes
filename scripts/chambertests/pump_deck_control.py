@@ -26,8 +26,8 @@ DRV8833 breakouts, pump 9 the DFR0523 aeration pump.
 TWO HEADS PER BRIDGE (wiring patch, 1 Dec 2026). Pumps 5 and 7 are aliases of
 6 and 8 on the board. connect() reads the board's routes() and the deck shows
 one column per bridge ("P5+6", "P7+8"), so no screen action can send two
-conflicting commands to one bridge. Keep those pairs near the 0.12 working rate:
-two heads on one channel roughly halve the current headroom, and an overcurrent
+conflicting commands to one bridge. Watch those pairs at fast speed (0.5): two
+heads on one channel roughly halve the current headroom, and an overcurrent
 trip latches the DRV8833 until it is power-cycled.
 
 The rules from keypad_pump_control.py hold: the board owns the pumps and keeps
@@ -51,17 +51,19 @@ from actuators.pumps.supervisor import LinkSupervisor
 from actuators.pumps.pumpdeck import PumpDeck, open_deck, columns
 
 ## ---------------------------------------------------------------- envelope
-## Pumps 1-8 are the firmware defaults of 8ch_drv8833_pumpctrl.py: fast 0.12 is
-## the rig's working rate; perfusion pulses 5 s on / 55 s off at 0.083 inside a
-## 0.03-0.20 band; no stiction kick (a kick is a pressure transient into the
-## chip). Pump 9 is the DFR0523, as on the keypad rig (pump 3 there): it has a
-## torque floor near 0.5, so it is never turned down -- duty-cycle it instead.
+## Pumps 1-8 (perfusion): fast 0.5 as on the keypad rig; pulses 5 s on / 55 s
+## off at 0.081 inside a 0.03-0.20 band (30% -- on the deck's 5% grid); no
+## stiction kick (a kick is a pressure transient into the chip). Set here, not
+## in the firmware: connect() pushes them over its boot values (fast 0.12, slow
+## 0.083). Yatharth, 2 Dec. Pump 9 is the DFR0523, as on the keypad rig (pump 3
+## there): it has a torque floor near 0.5, so it is never turned down.
 PULSE_ON_S     = 5
 PULSE_PERIOD_S = 60
 PULSE_OFF_S    = PULSE_PERIOD_S - PULSE_ON_S
-PERFUSION_SPEED = 0.083
+PERFUSION_FAST  = 0.5
+PERFUSION_SPEED = 0.081
 
-_PERFUSION = {"fast_speed": 0.12, "slow_min": 0.03, "slow_max": 0.20,
+_PERFUSION = {"fast_speed": PERFUSION_FAST, "slow_min": 0.03, "slow_max": 0.20,
 			  "slow_speed": PERFUSION_SPEED, "pulse_duty": (PULSE_ON_S, PULSE_OFF_S),
 			  "continuous": False, "kick": (0.0, 0)}
 ENVELOPE = dict((n, dict(_PERFUSION)) for n in range(1, 9))
@@ -302,10 +304,10 @@ def set_envelope(n, apply_now=True, **kwargs):
 		emit("[red]{}[/]".format(err))
 		return None
 	if n in set(ROUTES) | set(ROUTES.values()):
-		if float(spec.get("fast_speed", 0)) > 0.3:
-			emit("[yellow]pump{} drives two heads on one bridge[/] -- fast {} is well "
-				 "above the 0.12 working rate; watch for an overcurrent latch.".format(
-					 n, spec["fast_speed"]))
+		if float(spec.get("fast_speed", 0)) > PERFUSION_FAST:
+			emit("[yellow]pump{} drives two heads on one bridge[/] -- fast {} is "
+				 "above {}; watch for an overcurrent latch.".format(
+					 n, spec["fast_speed"], PERFUSION_FAST))
 	if apply_now and LINK is not None:
 		env.push(ENVELOPE, PUMPSET, LINK, numbers=[n], emit=emit)
 		env.verify(ENVELOPE, LINK.state(), numbers=[n], emit=emit)
