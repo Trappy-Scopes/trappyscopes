@@ -219,6 +219,17 @@ class Sampler(threading.Thread):
 
 
 ## ---------------------------------------------------------------- panel
+## Laid out like the pump deck: a one-line header, the plot (takes whatever height is
+## left), a row of setting pads (a tap steps to the next value), one readout line, a
+## row of action pads, and a one-line log. Fits 80x24; still draws at about 60x12.
+GAINS = [16, 1]
+INTEGRATIONS = [101, 402, 13.7]
+LIGHTS = ["white", "red", "green", "blue", "wavelength"]
+DISPLAYS = ["pfd", "ch0", "ch1", "ch1/ch0"]
+LED_RGB = {"red": (200, 40, 40), "green": (30, 160, 70), "blue": (40, 90, 220),
+		   "white": (180, 180, 170), "wavelength": (150, 90, 200)}
+
+
 def _colour_of(ratio):
 	return "red" if ratio > 0.1 else ("green" if ratio > 0.025 else "blue")
 
@@ -230,59 +241,126 @@ def _series(s):
 	return [r[key] for r in s.buf]
 
 
-def _plot(s, height):
+def _plot(s, width, height):
 	import plotext as plt
 	from prompt_toolkit.formatted_text import ANSI
 	rows = list(s.buf)
-	if len(rows) < 2:
-		return ANSI(" waiting for readings...")
+	if len(rows) < 2 or height < 4:
+		return ANSI(" waiting for readings..." if len(rows) < 2 else "")
 	t0 = rows[-1]["t"]
 	plt.clf()
 	plt.plot([r["t"] - t0 for r in rows], _series(s), marker="braille")
-	units = {"pfd": "PFD (umol/m2/s)", "ch0": "ch0 counts", "ch1": "ch1 counts", "ch1/ch0": "ch1/ch0"}
-	plt.title(f"{units[s.s['display']]}  ({s.s['light']})")
-	plt.xlabel("seconds")
-	plt.plotsize(shutil.get_terminal_size().columns - 2, height)
+	units = {"pfd": "PFD umol/m2/s", "ch0": "ch0 counts", "ch1": "ch1 counts", "ch1/ch0": "ch1/ch0"}
+	plt.title(f"{units[s.s['display']]} · {s.s['light']}" + (f" {s.s['wavelength_nm']:g} nm" if s.s["light"] == "wavelength" else ""))
+	plt.plotsize(max(20, width), height)
 	plt.theme("clear")
 	return ANSI(plt.build())
 
 
+def _readout(s):
+	r = s.last
+	if not r:
+		return " no reading yet"
+	parts = [f"ch0 {r['ch0']}", f"ch1 {r['ch1']}", f"PFD {r['pfd']:.4g}"]
+	if s.s["light"] == "white":
+		ratio = r["pfd"] / r["pfd_lux"] if r["pfd_lux"] else float("nan")
+		parts += [f"lux {r['lux']:.1f}", f"PFD(lux) {r['pfd_lux']:.4g}", f"x{ratio:.2f}"]
+	if r["ch0"]:
+		q = r["ch1"] / r["ch0"]
+		parts.append(f"ch1/ch0 {q:.3f} {_colour_of(q)}-like")
+	if r["saturated"]:
+		parts.append("SATURATED")
+	return " " + " · ".join(parts)
+
+
+def _step(options, current):
+	i = options.index(current) if current in options else -1
+	return options[(i + 1) % len(options)]
+
+
 def _panel(s):
-	from core.idioms.deck import Deck
-	from prompt_toolkit.layout.containers import Window
+	import time as _t
+	from prompt_toolkit.application.current import get_app
+	from prompt_toolkit.layout.containers import HSplit, VSplit, Window, WindowAlign
 	from prompt_toolkit.layout.controls import FormattedTextControl
+	from prompt_toolkit.layout.dimension import Dimension
+	from core.idioms.deck import Deck, Pad
+	from actuators.pumps.pumpdeck import QuietTerminal, _paint, _centred, _scale
 
-	class LightDeck(Deck):
+	PAD_H = lambda: Dimension(min=1, preferred=2)
+	CELL = lambda: Dimension(min=5, preferred=12, weight=1)
+
+	class LivePad(Pad):
+		"""A pad whose text and colour follow the meter (as in the pump deck)."""
+		def __init__(self, deck, name, text, colour, tap, hold=None):
+			self._text_fn, self._colour_fn = text, colour
+			super().__init__(deck, name, tap=tap, hold=hold)
+			self.window.height, self.window.width = PAD_H(), CELL()
+
+		def _text(self):
+			return _centred(str(self.deck.safe(self._text_fn, default="?")).split("\n"), self.window, 2)
+
+		def _style(self):
+			if self.pressed:
+				return "bg:#e6e6e6 #000000 bold"
+			style = self.deck.safe(self._colour_fn, default=_paint((40, 40, 40)))
+			return style + (" underline" if get_app().layout.current_window is self.window else "")
+
+	class MeterDeck(Deck):
+		def __init__(self):
+			super().__init__(title="lux1 light meter", refresh=0.2, log_lines=1, hold_delay=0.4, tick=0.08)
+
+		def echo(self, text, level="info"):
+			self.history.append({"t": round(_t.time() - self._t0, 2), "level": level, "text": str(text)})
+			del self.history[:-200]
+
+		def run(self):
+			with QuietTerminal(self.echo):
+				return super().run()
+
+		def pad(self, name, text, colour, tap, hold=None):
+			return self._keep(LivePad(self, name, text, colour, tap, hold))
+
 		def _build(self):
-			root, grid = super()._build()
-			root.children.insert(1, Window(FormattedTextControl(lambda: _plot(s, 16)), height=17))
-			return root, grid
+			grey, dim = _paint((70, 70, 70), bold=False), _paint((45, 45, 45), bold=False)
+			cyc = lambda key, opts: (lambda: s.set(key, _step(opts, s.s[key])))
+			settings = [
+				self.pad("GAIN", lambda: f"gain\n{s.s['gain']}x", lambda: grey, cyc("gain", GAINS)),
+				self.pad("INT", lambda: f"int.\n{s.s['integration_ms']:g} ms", lambda: grey, cyc("integration_ms", INTEGRATIONS)),
+				self.pad("LIGHT", lambda: f"light\n{s.s['light']}", lambda: _paint(_scale(LED_RGB[s.s['light']], 0.8)), cyc("light", LIGHTS)),
+				self.pad("SHOW", lambda: f"show\n{s.s['display']}", lambda: grey, cyc("display", DISPLAYS)),
+				self.pad("NM-", lambda: f"λ −5\n{s.s['wavelength_nm']:g} nm", lambda: grey if s.s["light"] == "wavelength" else dim,
+						 lambda: s.set("wavelength_nm", max(300, s.s["wavelength_nm"] - 5)), hold=lambda: s.set("wavelength_nm", max(300, s.s["wavelength_nm"] - 5))),
+				self.pad("NM+", lambda: f"λ +5\n{s.s['wavelength_nm']:g} nm", lambda: grey if s.s["light"] == "wavelength" else dim,
+						 lambda: s.set("wavelength_nm", min(1100, s.s["wavelength_nm"] + 5)), hold=lambda: s.set("wavelength_nm", min(1100, s.s["wavelength_nm"] + 5))),
+			]
+			actions = [
+				self.pad("PAUSE", lambda: "resume" if s.paused else "pause", lambda: _paint((150, 110, 0)) if s.paused else grey,
+						 lambda: setattr(s, "paused", not s.paused)),
+				self.pad("MARK", lambda: "mark", lambda: grey if s.exp is not None else dim,
+						 lambda: s.exp.note(f"mark: PFD {s.last['pfd']:.4g}") if s.exp is not None and s.last else None),
+				self.pad("CLEAR", lambda: "clear plot", lambda: grey, lambda: s.buf.clear()),
+				self.pad("Exit", lambda: "exit", lambda: _paint((120, 20, 20)), self._exit),
+			]
+			holder = []
+			plot = Window(FormattedTextControl(lambda: _plot(s, *((holder[0].render_info.window_width, holder[0].render_info.window_height)
+														  if holder and holder[0].render_info else (78, 12)))),
+						  height=Dimension(min=4, preferred=14, weight=1))
+			holder.append(plot)
+			header = Window(FormattedTextControl(self._header_text), height=1, style="class:header")
+			reading = Window(FormattedTextControl(lambda: self.safe(lambda: _readout(s), default=" ?")), height=1, style="#d8d8d8")
+			log_line = Window(FormattedTextControl(self._log_text), height=1)
+			root = HSplit([header, plot, VSplit([p.window for p in settings], padding=1), reading,
+						   VSplit([p.window for p in actions], padding=1), log_line])
+			return root, [[p.window for p in settings], [p.window for p in actions]]
 
-	rec = s.exp.name if s.exp is not None else "not recording (no experiment open)"
-	d = LightDeck(title=f"lux1 light meter · {rec}", status=lambda: f"{s.state} · {s.rate:.1f} Hz · errors {s.errors}")
-	g = lambda k: (lambda: s.s[k])
-	d.choice("gain", [1, 16], g("gain"), lambda v: s.set("gain", v))
-	d.row_break()
-	d.choice("integration ms", [13.7, 101, 402], g("integration_ms"), lambda v: s.set("integration_ms", v))
-	d.row_break()
-	d.choice("light", ["red", "green", "blue", "white", "wavelength"], g("light"), lambda v: s.set("light", v))
-	d.row_break()
-	d.choice("display", ["pfd", "ch0", "ch1", "ch1/ch0"], g("display"), lambda v: s.set("display", v))
-	last = lambda k, f="{:.4g}": (lambda: f.format(s.last[k]) if s.last else "-")
-	ratio = lambda: (lambda r: f"{r:.3f} ({_colour_of(r)}-like)")(s.last["ch1"] / s.last["ch0"]) if s.last and s.last["ch0"] else "-"
-	d.panel("reading", [d.readout("ch0", last("ch0", "{}")), d.readout("ch1", last("ch1", "{}")),
-						d.readout("PFD", last("pfd")), d.readout("sat", last("saturated", "{}")),
-						d.readout("ch1/ch0", ratio)])
-	d.panel("white check", [d.readout("lux", last("lux", "{:.1f}")), d.readout("PFD_lux", last("pfd_lux")),
-							d.readout("ratio", lambda: f"{s.last['pfd'] / s.last['pfd_lux']:.2f}" if s.last and s.last["pfd_lux"] else "-"),
-							d.readout("white", lambda: s.s["white_spectrum"] or "CIE LED-B3")])
-	d.panel("settings", [d.field("λ nm", g("wavelength_nm"), lambda v: s.set("wavelength_nm", v), min=300, max=1100),
-						 d.field("period s", g("period_s"), lambda v: s.set("period_s", v), min=0.0),
-						 d.readout("sensor", lambda: "{board} {chip}".format(**s.meter.config))])
-	d.button("pause/resume", lambda: setattr(s, "paused", not s.paused))
-	d.button("mark", lambda: s.exp.note(f"mark: PFD {s.last['pfd']:.4g}") if s.exp is not None and s.last else None)
-	d.button("clear plot", lambda: s.buf.clear())
-	return d
+		def _header_text(self):
+			rec = s.exp.name if s.exp is not None else "not recording"
+			cfg = getattr(s.meter, "config", {}) or {}
+			return (f" lux1 {cfg.get('chip', '')} · {s.state} · {s.rate:.1f} Hz · errors {s.errors} · {rec}"
+					f" · q exits {_t.strftime('%H:%M:%S')}")
+
+	return MeterDeck()
 
 
 ## ---------------------------------------------------------------- entry points
@@ -299,11 +377,9 @@ def _begin():
 def start():
 	"""Connect, sample and open the panel. Blocks until the panel is closed (q)."""
 	s = _begin()
-	from actuators.pumps.pumpdeck import QuietTerminal
 	d = _panel(s)
 	try:
-		with QuietTerminal(lambda line, level="info": d.log(line.rstrip(), level)):
-			d.run()
+		d.run()                                  ## prints go to the panel's log line
 	finally:
 		_finish()
 
