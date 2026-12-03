@@ -10,7 +10,7 @@ AI Generated (Claude, Anthropic), 2026-12-03, with Yatharth.
 Recording follows the open experiment: with none open the panel only displays; with one
 open (this script's or another's) it writes to that experiment's `lightmeter` stream.
 
-The conversion is in lightmeter_pfd.py (one formula for red, green, blue, any wavelength
+The conversion is in tsl2561_pfd.py (one formula for red, green, blue, any wavelength
 and white). The TSL2561 reads at most ~10-15 Hz (13.7 ms integration plus the serial round
 trip); a shorter period just runs as fast as the sensor allows and the panel shows the rate.
 """
@@ -24,7 +24,7 @@ import logging as log
 from expframework.experiment import Experiment
 from hive.assembly import ScopeAssembly
 from hive.processorgroups.micropython import SerialMPDevice
-from scripts.calibration import lightmeter_pfd as P
+from scripts.calibration import tsl2561_pfd as P
 
 __description__ = "Live lux1 light meter: counts, PFD (red/green/blue/white/any wavelength), terminal plot."
 
