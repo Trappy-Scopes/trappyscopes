@@ -54,7 +54,8 @@ from actuators.pumps import Dashboard, parse_line
 from actuators.pumps import envelope as env
 from actuators.pumps.remote import hard_reset
 from actuators.pumps.pool import (PumpBoard, PumpPool, FirmwareTooOld, selection_rows,
-								  preview, save_selection, load_selection, reverse_sets)
+								  preview, save_selection, load_selection, reverse_sets,
+								  is_pump_circuit)
 from actuators.pumps.pumpdeck import PumpDeck, open_deck, columns, select_pumps
 
 ## ---------------------------------------------------------------- settings
@@ -121,7 +122,40 @@ def _on_incident(inc):
 	del exp.logs["link_incidents"][:-200]
 
 
+def _start_circuit(name, dev):
+	"""A Pico with a pump circuit id but no pumps: its circuit has not run on this
+	connection. The CLI's connect soft-resets it into the raw REPL, which skips
+	main.py, and only runs main.py when the device has exec_main: True in
+	trappyconfig.yaml -- and main.py prints a circuit that fails and carries on.
+	Run main.py once, as the mount would have, then put its pumps on the scope.
+	AI Generated (Claude), 2026-12-03."""
+	cid = dev('getattr(globals().get("board"), "circuit_id", None)')
+	if not is_pump_circuit(cid):
+		return False
+	emit("[yellow]{}: circuit {} is not running on this connection -- running "
+		 "main.py.[/]".format(name, cid))
+	try:
+		out = str(dev('exec(open("main.py").read())',
+					  timeout=getattr(dev, "EXEC_MAIN_TIMEOUT_S", 30)) or "")
+	except Exception as err:
+		emit("[red]{}: main.py failed:[/] {}".format(name, err))
+		return False
+	if "init failed" in out:
+		emit("[red]{}: the circuit failed to build:[/]\n{}".format(
+				name, out[out.index("init failed"):][:800]))
+		return False
+	try:
+		dev.handshake()                      ## pumpN_<rig> on the scope, as at mount
+	except Exception as err:
+		emit("[yellow]{}: handshake failed:[/] {}".format(name, err))
+	emit("[green]{}: circuit started.[/] [dim]Set exec_main: True for it in "
+		 "trappyconfig.yaml so the mount does this itself.[/dim]".format(name))
+	return True
+
+
 def _find_boards():
+	"""Every connected Pico with a pumpset, in mount order. Says why any other
+	Pico is left out -- nothing is dropped silently (2026-12-03)."""
 	from hive.processorgroups.micropython import MicropythonDevice
 	boards = []
 	for name, dev in list(scope.devices.items()):
@@ -133,15 +167,19 @@ def _find_boards():
 			continue
 		try:
 			b = PumpBoard.probe(name, dev)
+			if b is None and _start_circuit(name, dev):
+				b = PumpBoard.probe(name, dev)
 		except FirmwareTooOld as err:
 			emit("[red]{}[/]".format(err))
 			continue
 		except Exception as err:
 			emit("[yellow]{} did not answer the probe:[/] {}".format(name, err))
 			continue
-		if b is not None:
-			b.link = type(b.link)(b.pumpset, name=name, on_incident=_on_incident)
-			boards.append(b)
+		if b is None:
+			emit("[dim]{}: no pumps on it -- not a pump board, left out.[/dim]".format(name))
+			continue
+		b.link = type(b.link)(b.pumpset, name=name, on_incident=_on_incident)
+		boards.append(b)
 	return boards
 
 
