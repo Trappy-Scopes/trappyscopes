@@ -1177,7 +1177,7 @@ commands in flight at once would need the pending-ack table to be keyed by ID.
 !!! note "Provenance"
     Written by **Claude** (Anthropic) with Yatharth on 2026-11-16, while
     reworking the light calibration
-    (`scripts/calibration/control_volt_vs_sample_intensity.py`).
+    (`scripts/calibration/light/control_volt_vs_sample_intensity.py`).
 
 ### 16.1 The config gap ✅ on `main` (e48c980), not yet in `dev`
 
