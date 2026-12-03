@@ -123,6 +123,11 @@ class Sampler(threading.Thread):
 		if self.exp is not None:
 			self.exp.log("lightmeter_setting", attribs={key: value})
 
+	def toggle_pause(self):
+		self.paused = not self.paused
+		if self.exp is not None:
+			self.exp.log("lightmeter_paused" if self.paused else "lightmeter_resumed")
+
 	def _recompute(self):
 		rec = (getattr(self.meter, "config", {}) or {}).get("record")
 		self.k = P.pfd_per_count(self.s["light"], self.s["gain"], self.s["integration_ms"],
@@ -164,6 +169,8 @@ class Sampler(threading.Thread):
 				log.warning(f"lightmeter read failed: {e}")
 				self.stop_ev.wait(0.5)
 				continue
+			if self.pending:                ## gain/integration changed while this conversion ran:
+				continue                    ## its counts belong to the old settings, so drop it
 			if self.discard:
 				self.discard -= 1
 				self.state = "warming up"
@@ -336,7 +343,7 @@ def _panel(s):
 			]
 			actions = [
 				self.pad("PAUSE", lambda: "resume" if s.paused else "pause", lambda: _paint((150, 110, 0)) if s.paused else grey,
-						 lambda: setattr(s, "paused", not s.paused)),
+						 s.toggle_pause),
 				self.pad("MARK", lambda: "mark", lambda: grey if s.exp is not None else dim,
 						 lambda: s.exp.note(f"mark: PFD {s.last['pfd']:.4g}") if s.exp is not None and s.last else None),
 				self.pad("CLEAR", lambda: "clear plot", lambda: grey, lambda: s.buf.clear()),
