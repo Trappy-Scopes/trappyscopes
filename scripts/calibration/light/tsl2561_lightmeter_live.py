@@ -27,7 +27,29 @@ from hive.assembly import ScopeAssembly
 from scripts.calibration.light import tsl2561_pfd as P
 from scripts.calibration.light.tsl2561_mount import mount
 
-__description__ = "Live lux1 light meter: counts, PFD (red/green/blue/white/any wavelength), terminal plot."
+__description__ = \
+"""
+Live TSL2561 light meter (lux1): raw counts -> PFD for red, green, blue, white or any wavelength,
+plotted in the terminal so a light source can be tuned on the live feed.
+
+Usage:
+	create_exp()      optional: a standalone experiment that records the stream.
+	                  Settings go in exp.params (board_name="lux1", gain, integration_ms, light, ...).
+	start()           mounts the light meter, samples, and opens the panel; blocks until q.
+	stop()            stops sampling and saves; closes the experiment only if create_exp() made it.
+
+Recording follows the open experiment:
+	create_exp(); start(); stop()   record into a new experiment
+	start(); stop()                 inside another open experiment: adds its `lightmeter` stream
+	start()                         no experiment open: display only, nothing saved
+
+Also:
+	stream(seconds)   the same sampling without the panel
+	connect()         mount the light meter only (start() and stream() do it for you)
+	SETTINGS          defaults used when no experiment is open (e.g. SETTINGS["light"] = "red")
+
+The TSL2561 reads at most ~10-15 Hz (13.7 ms integration); the panel shows the rate it reaches.
+"""
 
 SETTINGS = {
 	"board_name": "lux1",   ## the Pico's board.name
