@@ -954,7 +954,7 @@ def cal_report():
 
 
 ## ---------------------------------------------------------------- plots
-## Follows the light-calibration precedent (control_volt_vs_sample_intensity.py):
+## Follows the light-calibration precedent (light/tsl2561_control_volt_vs_sample_intensity.py):
 ## build the figure from the stored calibration, save a png next to the script,
 ## and hand it to the experiment if it will take an image.
 
