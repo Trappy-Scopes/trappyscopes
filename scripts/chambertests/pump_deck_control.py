@@ -14,7 +14,8 @@ to the board(s) named in AIR, all of them at once; none means mains.
 
 	create_exp()     make the experiment record
 	connect()        find the pump boards, set direction, push the envelope
-	select()         OPTIONAL: pick which pumps and air ports are in, then the deck
+	select()         OPTIONAL: pick which pumps and air ports are in, and which way
+	                 each channel turns (fwd / REV, this session), then the deck
 	deck()           the deck -- all pumps (less SKIP) unless select() chose
 	status()         one-shot table
 	stop()           stop the pumps, close the record
@@ -53,7 +54,7 @@ from actuators.pumps import Dashboard, parse_line
 from actuators.pumps import envelope as env
 from actuators.pumps.remote import hard_reset
 from actuators.pumps.pool import (PumpBoard, PumpPool, FirmwareTooOld, selection_rows,
-								  preview, save_selection, load_selection)
+								  preview, save_selection, load_selection, reverse_sets)
 from actuators.pumps.pumpdeck import PumpDeck, open_deck, columns, select_pumps
 
 ## ---------------------------------------------------------------- settings
@@ -269,19 +270,25 @@ def air(*boards):
 
 ## ---------------------------------------------------------------- the deck
 def select():
-	"""Choose pumps and air ports on the screen, then open the deck with them."""
+	"""Choose pumps, air ports and direction on the screen, then open the deck.
+
+	Direction starts from REVERSE and replaces it for this session (recoveries
+	re-apply the new one); edit REVERSE above to change the default. A channel
+	whose direction changes is stopped first."""
 	if not BOARDS:
 		emit("[red]Run connect() first.[/]")
 		return None
 	start = load_selection(BOARDS) or (
 		dict((k, v) for k, v in POOL.skipped.items() if v), [b.label for b in POOL.air])
 	got = select_pumps(selection_rows(BOARDS), skip=start[0], air=start[1],
+					   reverse=reverse_sets(BOARDS, REVERSE),
 					   preview=lambda s, a: preview(BOARDS, s, a), title="pumps")
 	if got is None:
 		emit("[dim]Selection left; nothing changed.[/dim]")
 		return None
 	save_selection(BOARDS, got["skip"], got["air"])
 	_build(got["skip"], got["air"])
+	set_direction(got["reverse"])
 	pump_map()
 	push_envelope()
 	return deck()

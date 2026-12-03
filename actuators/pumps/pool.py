@@ -320,13 +320,7 @@ class PumpPool:
 		with self._lock:
 			report = {}
 			for b in self.boards:
-				spec = _pick(b, reverse)
-				if spec == "all":
-					want = set(b.target(n) for n in b.numbers)
-				else:
-					want = set(b.target(int(x)) for x in spec if str(x) != "air")
-					if "air" in [str(x) for x in spec] and b.air is not None:
-						want.add(b.air)
+				want = _reversed(b, reverse)
 				now = {}
 				for t in sorted(set(b.target(n) for n in b.numbers)) + (
 						[b.air] if b.air is not None else []):
@@ -368,7 +362,26 @@ class PumpPool:
 				log.warning("pump shelf %s: %s", uid, err)
 
 
+def _reversed(board, reverse):
+	"""Local targets a REVERSE spec turns round on this board; its air port too
+	when the spec lists "air"."""
+	spec = _pick(board, reverse)
+	if spec == "all":
+		return set(board.target(n) for n in board.numbers)
+	want = set(board.target(int(x)) for x in spec if str(x) != "air")
+	if "air" in [str(x) for x in spec] and board.air is not None:
+		want.add(board.air)
+	return want
+
+
 ## ===================================================================== selection
+def reverse_sets(boards, reverse):
+	"""{board label: [local targets reversed]} for a REVERSE spec. What the
+	selection screen starts from, and the shape it hands back -- which
+	PumpPool.set_direction() takes as it is. AI Generated (Claude), 2026-12-03."""
+	return dict((b.label, sorted(_reversed(b, reverse))) for b in boards)
+
+
 def selection_rows(boards):
 	"""Rows for pumpdeck.select_pumps(): one per board, a pad per channel."""
 	rows = []

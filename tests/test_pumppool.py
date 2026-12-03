@@ -12,7 +12,7 @@ import unittest
 from actuators.pumps.simulated import SimPump, SimPumpSet
 from actuators.pumps.supervisor import LinkSupervisor
 from actuators.pumps.pool import (PumpBoard, PumpPool, preview, save_selection,
-								  load_selection, selection_rows)
+								  load_selection, selection_rows, reverse_sets)
 from actuators.pumps import envelope as env
 
 CIRC = {"8ch": (8, {5: 6, 7: 8}, 9), "4ch": (4, {}, 5), "2ch": (2, {}, 3)}
@@ -219,6 +219,38 @@ class Screen(unittest.TestCase):
 			inp.send_text(" ")
 			got = select_pumps(selection_rows(bs), air=["8ch"])
 		self.assertEqual(got, {"skip": {"8ch": [1]}, "air": ["8ch"]})
+
+	def test_selector_direction_row(self):
+		"""2026-12-03: a fwd / REV row under each board; the result feeds
+		set_direction() as it is."""
+		from prompt_toolkit.application import create_app_session
+		from prompt_toolkit.input import create_pipe_input
+		from prompt_toolkit.output import DummyOutput
+		from actuators.pumps.pumpdeck import select_pumps
+		bs, p = pool(rigs=("8ch", "4ch"))
+		start = reverse_sets(bs, {"8ch": [1, 2, 3, 5, 6, 7, 8, "air"]})
+		self.assertEqual(start, {"8ch": [1, 2, 3, 6, 8, 9], "4ch": []})
+		with create_pipe_input() as inp, create_app_session(input=inp, output=DummyOutput()):
+			inp.send_text("\x1b[B")              ## 8ch dir row
+			for _ in range(3):
+				inp.send_text("\x1b[C")          ## 8ch 4
+			inp.send_text(" ")                   ## 4 -> REV
+			inp.send_text("\x1b[D")
+			inp.send_text(" ")                   ## 3 -> fwd
+			for _ in range(3):
+				inp.send_text("\x1b[B")          ## past 4ch and its dir row to the bottom
+			for _ in range(5):
+				inp.send_text("\x1b[D")          ## ALL ON
+			for _ in range(3):
+				inp.send_text("\x1b[C")          ## START DECK
+			inp.send_text(" ")
+			got = select_pumps(selection_rows(bs), air=["8ch"], reverse=start)
+		self.assertEqual(got["reverse"], {"8ch": [1, 2, 4, 6, 8, 9], "4ch": []})
+		self.assertEqual(got["skip"], {})
+		p.set_direction(got["reverse"])
+		inner = bs[0].pumpset.inner
+		self.assertEqual(sorted(n for n in inner.pumps if inner.is_reversed(n)),
+						 [1, 2, 4, 5, 6, 7, 8, 9])
 
 
 if __name__ == "__main__":
