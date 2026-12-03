@@ -1,6 +1,7 @@
 import datetime
 from expframework.experiment import Experiment
 from hive.assembly import ScopeAssembly
+from scripts.calibration.light.tsl2561_mount import mount
 import numpy as np
 import time
 #from sklearn.linear_model import LinearRegression
@@ -73,6 +74,7 @@ def create_exp():
 								  ["red", "green",  "blue"]
 								  ]
 	exp.params["stabilization_delay_s"] = 0.2
+	exp.params["board_name"] = "lux1"      ## the light meter Pico's board.name
 	exp.params["sweeps"] = 4        ## up, down, up, down: two full hysteresis loops, N=4 per voltage
 
 
@@ -146,6 +148,7 @@ def single_channel_calibration():
 	"""
 	global exp
 	global scope
+	mount(exp.params.get("board_name", "lux1"))
 	sensor = check_sensor()
 	exp.attribs["lightmeter"] = sensor
 	print("Light meter: ", sensor)
