@@ -9,6 +9,7 @@ from rich.pretty import Pretty
 
 from hive.assembly import ScopeAssembly
 from expframework.experiment import Experiment 
+from scripts.calibration.light.tsl2561_mount import mount
 
 __description__ = \
 """
@@ -26,11 +27,13 @@ def create_exp():
 	exp.attribs["sample_period_s"] = 60
 	exp.attribs["total_time_hours"] = 24
 	exp.attribs["beacon_state"] = True
+	exp.attribs["board_name"] = "lux1"      ## the light meter Pico's board.name
 
 	scope.beacon.blink()
 
 def start():
 	global exp, scope
+	mount(exp.attribs.get("board_name", "lux1"))
 	
 	if exp.attribs["beacon_state"]:
 		scope.beacon.on()

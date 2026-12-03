@@ -2,6 +2,7 @@
 Live light-meter panel for lux1 (TSL2561): raw counts -> PFD, plotted in the terminal.
 AI Generated (Claude, Anthropic), 2026-12-03, with Yatharth.
 
+    connect()         mount the light meter (exp.params["board_name"], default lux1)
     create_exp()      optional: a standalone experiment that records the stream
     start()           connect lux1, sample, and open the panel (blocks until q)
     stream(seconds)   the same without the panel, for logging or tests
@@ -23,13 +24,13 @@ import logging as log
 
 from expframework.experiment import Experiment
 from hive.assembly import ScopeAssembly
-from hive.processorgroups.micropython import SerialMPDevice
 from scripts.calibration.light import tsl2561_pfd as P
+from scripts.calibration.light.tsl2561_mount import mount
 
 __description__ = "Live lux1 light meter: counts, PFD (red/green/blue/white/any wavelength), terminal plot."
 
 SETTINGS = {
-	"board": "lux1",
+	"board_name": "lux1",   ## the Pico's board.name
 	"period_s": 0.02,          ## asked for 50 Hz; the sensor caps it (see the docstring)
 	"gain": 16,
 	"integration_ms": 101,
@@ -42,7 +43,6 @@ SETTINGS = {
 	"save_every_s": 30,
 }
 STREAM = "lightmeter"
-SERIAL_TIMEOUT_S = 5
 
 _meter = None                  ## proxy of the Pico's `lightmeter`
 _sampler = None
@@ -66,35 +66,10 @@ def _settings():
 
 
 ## ---------------------------------------------------------------- connection
-def connect(board=None):
-	"""The `lightmeter` proxy of the Pico whose board.name is `board`."""
+def connect(board_name=None):
+	"""Mount the light meter (tsl2561_mount.mount); board_name defaults to exp.params["board_name"], then "lux1"."""
 	global _meter
-	scope = ScopeAssembly.current
-	board = board or _settings()["board"]
-	have = scope.devices.get("lightmeter") if scope else None
-	if have is not None and (getattr(have, "config", {}) or {}).get("board") == board:
-		_meter = have
-		return _meter
-	if scope:                                  ## never probe a port the scope already holds
-		for d in scope.devices.values():
-			if isinstance(d, SerialMPDevice) and d.connected and d.port not in SerialMPDevice.exclusion_list:
-				SerialMPDevice.exclusion_list.append(d.port)
-	dev = SerialMPDevice(name=board, search_name=board, connect="autoconnect", exec_main=True, handshake=False)
-	if not dev.connected:
-		raise RuntimeError(f"{board} not found on USB. Plugged in, and board.py says name = {board!r}?")
-	ser = getattr(dev.device, "serial", None)  ## main's serial calls have no timeout of their own
-	if ser is not None:
-		ser.timeout = ser.write_timeout = SERIAL_TIMEOUT_S
-	proxy = dev.emit_proxy("lightmeter")
-	proxy.config = dev.device_config("lightmeter")
-	if not str(proxy.config.get("chip", "")).startswith("TSL2561"):
-		raise RuntimeError(f"{board}: not a TSL2561 light meter: {proxy.config}")
-	if scope:
-		if "lightmeter" not in scope.devices:
-			scope.add_device("lightmeter", proxy, description=f"{board}: TSL2561 light meter.")
-		if board not in scope.devices:
-			scope.add_device(board, dev, description="Pico: TSL2561 light meter.")
-	_meter = proxy
+	_meter = mount(board_name or _settings()["board_name"])
 	return _meter
 
 
