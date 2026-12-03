@@ -12,7 +12,8 @@ import unittest
 from actuators.pumps.simulated import SimPump, SimPumpSet
 from actuators.pumps.supervisor import LinkSupervisor
 from actuators.pumps.pool import (PumpBoard, PumpPool, preview, save_selection,
-								  load_selection, selection_rows, reverse_sets)
+								  load_selection, selection_rows, reverse_sets,
+								  FirmwareTooOld, is_pump_circuit)
 from actuators.pumps import envelope as env
 
 CIRC = {"8ch": (8, {5: 6, 7: 8}, 9), "4ch": (4, {}, 5), "2ch": (2, {}, 3)}
@@ -179,6 +180,59 @@ class Direction(unittest.TestCase):
 		self.assertEqual(air, ["4ch"])
 		self.assertEqual(PumpPool(bs, air=air, skip=skip).numbers(), list(range(1, 10)))
 		self.assertEqual(selection_rows(bs)[0]["cols"][4], (6, "5+6"))
+
+
+class FakePico:
+	"""Evaluates the probe's expressions in a dict standing in for the board's
+	globals -- which is what globals() means inside them."""
+
+	def __init__(self, **g):
+		self.g = g
+
+	def __call__(self, expr, timeout=10):
+		return eval(expr, self.g)
+
+
+def kitronik(circuit="2ch_peristat_kitroniks_vx_shield", running=True, api=True, rig="2ch"):
+	board = type("board", (), {"circuit_id": circuit, "name": "pico_pumps_2ch"})
+	g = {"board": board}
+	if running:
+		ps = SimPumpSet({1: SimPump(name="pump1_" + rig), 2: SimPump(name="pump2_" + rig),
+						 3: SimPump(name="airpump_" + rig)})
+		g.update(pumpset=ps, routes=lambda: {})
+		if api:
+			g["set_reverse"] = ps.set_reverse
+			g["RIG"] = rig
+	return FakePico(**g)
+
+
+class Probe(unittest.TestCase):
+	"""2026-12-03: a pump board is any board with a pumpset."""
+
+	def test_listed_circuit(self):
+		b = PumpBoard.probe("pico_pumps_2ch", kitronik())
+		self.assertEqual((b.rig, b.numbers, b.air), ("2ch", [1, 2], 3))
+
+	def test_unlisted_circuit_still_joins(self):
+		b = PumpBoard.probe("pico_pumps_2ch", kitronik(circuit="kitronik_rebuild_v3"))
+		self.assertEqual((b.rig, b.numbers, b.air, b.circuit),
+						 ("2ch", [1, 2], 3, "kitronik_rebuild_v3"))
+
+	def test_circuit_not_running_is_not_too_old(self):
+		self.assertIsNone(PumpBoard.probe("pico_pumps_2ch", kitronik(running=False)))
+
+	def test_no_board_module(self):
+		self.assertIsNone(PumpBoard.probe("x", FakePico()))
+
+	def test_old_firmware(self):
+		with self.assertRaises(FirmwareTooOld):
+			PumpBoard.probe("pico_pumps_2ch", kitronik(api=False))
+
+	def test_pump_circuit_names(self):
+		self.assertTrue(is_pump_circuit("2ch_peristat_kitroniks_vx_shield"))
+		self.assertTrue(is_pump_circuit("8ch_drv8833_pumpctrl"))
+		self.assertFalse(is_pump_circuit("pimoroni_rgb_sparkly_rainbows_cntlr"))
+		self.assertFalse(is_pump_circuit(None))
 
 
 class Screen(unittest.TestCase):

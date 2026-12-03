@@ -78,14 +78,21 @@ class PumpBoard:
 
 	@classmethod
 	def probe(cls, name, device, circuits=PUMP_CIRCUITS):
-		"""Read one Pico. None if it is not a pump board; FirmwareTooOld if it
-		is one, on firmware older than the unified pump circuits."""
+		"""Read one Pico. None if it has no pumps right now; FirmwareTooOld if
+		its pumps lack the unified pump API.
+
+		A pump board is any board with a `pumpset` -- whatever its circuit id.
+		2026-12-03: the probe used to accept only PUMP_CIRCUITS (dropping any
+		other board silently), and called a board whose circuit had not run
+		"too old". `circuits` is kept for callers; it no longer gates.
+		AI Generated (Claude)."""
 		from .remote import RemotePumpSet
-		head = device('{"circuit": board.circuit_id, "rig": globals().get("RIG"), '
-					  '"api": "set_reverse" in globals()}')
-		if not isinstance(head, dict) or head.get("circuit") not in circuits:
+		head = device('{"circuit": getattr(globals().get("board"), "circuit_id", None), '
+					  '"rig": globals().get("RIG"), "api": "set_reverse" in globals(), '
+					  '"pumps": "pumpset" in globals()}')
+		if not isinstance(head, dict) or not head.get("pumps"):
 			return None
-		if not head.get("rig") or not head.get("api"):
+		if not head.get("api"):
 			raise FirmwareTooOld("{} runs {} without the unified pump API -- sync "
 								 "pico_firmware (44e4266 or later) to it".format(
 									 name, head.get("circuit")))
@@ -95,10 +102,26 @@ class PumpBoard:
 		names = dict((int(k), str(v)) for k, v in info["names"].items())
 		air = [n for n, nm in names.items() if nm.startswith("airpump")]
 		air = air[0] if air else None
-		return cls(name, head["rig"], [n for n in names if n != air],
+		rig = head.get("rig") or _rig_of(names) or str(name)
+		return cls(name, rig, [n for n in names if n != air],
 				   routes=info.get("routes"), air=air,
 				   pumpset=RemotePumpSet(numbers=sorted(names), device=device),
-				   circuit=head["circuit"], uid=info.get("uid"))
+				   circuit=head.get("circuit"), uid=info.get("uid"))
+
+
+def _rig_of(names):
+	"""'2ch' from pump names like pump1_2ch / airpump_2ch; None for bare names."""
+	for nm in names.values():
+		if "_" in nm:
+			return nm.split("_", 1)[1]
+	return None
+
+
+def is_pump_circuit(circuit_id):
+	"""A circuit id that builds pumps: one of PUMP_CIRCUITS, or any id naming a
+	pump or peristaltic circuit. Used before running a board's main.py."""
+	cid = str(circuit_id or "").lower()
+	return bool(cid) and (cid in PUMP_CIRCUITS or "pump" in cid or "peristat" in cid)
 
 
 class _PoolPump:
