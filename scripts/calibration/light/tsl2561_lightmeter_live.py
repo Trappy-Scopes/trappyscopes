@@ -24,7 +24,7 @@ import logging as log
 from expframework.experiment import Experiment
 from hive.assembly import ScopeAssembly
 from hive.processorgroups.micropython import SerialMPDevice
-from scripts.calibration import tsl2561_pfd as P
+from scripts.calibration.light import tsl2561_pfd as P
 
 __description__ = "Live lux1 light meter: counts, PFD (red/green/blue/white/any wavelength), terminal plot."
 
