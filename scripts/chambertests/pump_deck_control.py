@@ -68,7 +68,9 @@ AIRPUMP   = {"fast_speed": 1.0, "slow_min": 0.45, "slow_max": 1.0,
 			 "slow_speed": 1.0, "continuous": True, "kick": (1.0, 1000)}
 
 ## Keys are a board type (rig tag) or a trappyconfig device name; a device wins.
-REVERSE = {"8ch": "all"}            ## "all" or [local numbers, "air"]
+## 3 Dec: 8ch pump 4 left forward -- it does not turn reversed (BIN2 / GP14
+## suspect). Back to "all" once board2 is checked. AI Generated (Claude).
+REVERSE = {"8ch": [1, 2, 3, 5, 6, 7, 8]}    ## "all" or [local numbers, "air"]
 AIR     = ("8ch",)                  ## air ports with a head on them; () = mains
 SKIP    = {}                        ## e.g. {"8ch": (5, 6, 7, 8)} -- left off the deck
 BEEP_MS = 35                        ## every command; 0 = silent
