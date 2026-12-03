@@ -10,7 +10,7 @@ from expframework.experiment import Experiment
 import schedule
 
 from scripts.alignmenttools import framealignment
-from scripts.calibration.light import control_volt_vs_sample_intensity
+from scripts.calibration.light import tsl2561_control_volt_vs_sample_intensity as control_volt_vs_sample_intensity
 
 __description__ = \
 """
