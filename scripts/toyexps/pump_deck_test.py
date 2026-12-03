@@ -11,7 +11,7 @@ under the 1 Dec patch (5 -> 6, 7 -> 8 share a bridge).
 Runs in the trappyscopes CLI, or in a plain Python from the repository root:
 
 	exec(open("scripts/toyexps/pump_deck_test.py").read())     # opens the deck
-	select()          # the selection screen, then the deck
+	select()          # the selection screen (pumps, air, fwd / REV), then the deck
 	deck()            # reopen the deck; q / Esc / Exit leave it
 	air("8ch", "4ch") # AIR to two ports at once;  air()  = mains
 	status()          # one row per column, and the beeps per board
@@ -34,7 +34,7 @@ from actuators.pumps.simulated import SimPump, SimPumpSet
 from actuators.pumps.dashboard import Dashboard
 from actuators.pumps.supervisor import LinkSupervisor
 from actuators.pumps.pool import (PumpBoard, PumpPool, selection_rows, preview,
-								  save_selection, load_selection)
+								  save_selection, load_selection, reverse_sets)
 from actuators.pumps.pumpdeck import PumpDeck, open_deck, columns, select_pumps
 
 ## The three unified pump circuits: perfusion count, shared bridges, air port.
@@ -151,13 +151,17 @@ def connect(boards=None, latency_s=SIM_LATENCY_S):
 
 
 def select():
+	global SIM_REVERSE
 	start = load_selection(BOARDS, SIM_STATEDIR) or (SIM_SKIP, list(SIM_AIR))
 	got = select_pumps(selection_rows(BOARDS), skip=start[0], air=start[1],
+					   reverse=reverse_sets(BOARDS, SIM_REVERSE),
 					   preview=lambda s, a: preview(BOARDS, s, a), title="pumps (sim)")
 	if got is None:
 		return None
 	save_selection(BOARDS, got["skip"], got["air"], SIM_STATEDIR)
 	_build(got["skip"], got["air"])
+	SIM_REVERSE = got["reverse"]
+	POOL.set_direction(SIM_REVERSE)
 	return deck()
 
 

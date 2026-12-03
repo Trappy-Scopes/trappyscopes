@@ -721,7 +721,7 @@ def make_view(ctl, title="pumps", banner=""):
 
 
 ## ===================================================================== selection
-def select_pumps(rows, skip=None, air=(), preview=None, title="pumps"):
+def select_pumps(rows, skip=None, air=(), preview=None, title="pumps", reverse=None):
 	"""The optional screen before the deck: which pumps and air ports are in.
 
 	AI Generated (Claude, Anthropic), 2026-12-02.
@@ -730,6 +730,10 @@ def select_pumps(rows, skip=None, air=(), preview=None, title="pumps"):
 	    skip    {label: {local targets left out}}   -- the starting choice
 	    air     {labels whose air port has a head}  -- empty = mains
 	    preview fn(skip, air) -> one line: what the deck will be numbered
+	    reverse {label: {local targets reversed}}  -- given, each board gets a
+	            second "dir" row of fwd / REV pads, and the result a "reverse"
+	            entry, {label: [targets]}, for PumpPool.set_direction()
+	            (2026-12-03)
 
 	Returns {"skip": {...}, "air": [...]} on START DECK, None on Exit / q.
 	One row per board, in mount order; a pad is a channel (a shared pair is one).
@@ -738,6 +742,7 @@ def select_pumps(rows, skip=None, air=(), preview=None, title="pumps"):
 	 Dimension, Deck, Pad) = _deck_classes()
 	skip = dict((k, set(v)) for k, v in (skip or {}).items())
 	air = set(air or ())
+	rev = None if reverse is None else dict((k, set(v)) for k, v in reverse.items())
 	width = max([len(r["cols"]) for r in rows] or [1])
 	CELL = lambda: Dimension(min=4, preferred=8, weight=1)
 	TALL = lambda: Dimension(min=1, preferred=2)
@@ -790,6 +795,11 @@ def select_pumps(rows, skip=None, air=(), preview=None, title="pumps"):
 			air.symmetric_difference_update({label})
 			self.log("air {} {}".format(label, "on" if label in air else "off"))
 
+		def _flip_dir(self, label, t):
+			s = rev.setdefault(label, set())
+			s.symmetric_difference_update({t})
+			self.log("{} {} {}".format(label, t, "reverse" if t in s else "forward"))
+
 		def _all(self, on):
 			for r in rows:
 				skip[r["label"]] = set() if on else set(t for t, _ in r["cols"])
@@ -801,6 +811,9 @@ def select_pumps(rows, skip=None, air=(), preview=None, title="pumps"):
 		def _start(self):
 			done["result"] = {"skip": dict((k, sorted(v)) for k, v in skip.items() if v),
 							  "air": sorted(air)}
+			if rev is not None:
+				done["result"]["reverse"] = dict((r["label"], sorted(rev.get(r["label"], ())))
+												 for r in rows)
 			self._exit()
 
 		def _build(self):
@@ -831,6 +844,22 @@ def select_pumps(rows, skip=None, air=(), preview=None, title="pumps"):
 							  style="#d8d8d8 bold")
 				out.append(VSplit([name] + cells, padding=1))
 				grid.append([p.window for p in pads])
+				if rev is None:
+					continue
+				## the board's direction row: one fwd / REV pad under each channel
+				dirs = [self._pad(
+					"{} dir {}".format(lab, text),
+					lambda t=t, text=text, lab=lab: "{}\n{}".format(
+						text, "REV" if t in rev.get(lab, ()) else "fwd"),
+					lambda t=t, lab=lab: _paint(DOWN_COL if t in rev.get(lab, ())
+												else _scale(DOWN_COL, 0.15)),
+					lambda t=t, lab=lab: self._flip_dir(lab, t)) for t, text in r["cols"]]
+				dcells = ([p.window for p in dirs] +
+						  [Window(width=CELL()) for _ in range(width - len(dirs) + 1)])
+				dname = Window(FormattedTextControl(" dir"), width=6, height=1,
+							   style="#8a8a8a")
+				out.append(VSplit([dname] + dcells, padding=1))
+				grid.append([p.window for p in dirs])
 			out.append(Window(FormattedTextControl(lambda: " deck will show: " + (
 				self.safe(lambda: preview(skip, air), default="?") if preview else "")),
 				height=1, style="#c8c8c8"))
@@ -848,8 +877,9 @@ def select_pumps(rows, skip=None, air=(), preview=None, title="pumps"):
 			out.append(VSplit([b.window for b in bottom], padding=1))
 			grid.append([b.window for b in bottom])
 			header = Window(FormattedTextControl(
-				lambda: " {} · SELECT · {} board{} · tap to include / exclude".format(
-					title, len(rows), "s" if len(rows) != 1 else "")),
+				lambda: " {} · SELECT · {} board{} · tap to include / exclude{}".format(
+					title, len(rows), "s" if len(rows) != 1 else "",
+					"" if rev is None else " · dir: fwd / REV")),
 				height=1, style="class:header")
 			log_line = Window(FormattedTextControl(self._log_text), height=1)
 			return HSplit([header] + out + [log_line]), grid
