@@ -77,7 +77,13 @@ def create_exp(name="sampled_longterm_dummy"):
 	exp.attribs["beacon_stabilization_delay_s"] = 1
 	exp.attribs["sync_files"] = True         # move each chunk to the file server
 	exp.attribs["telemetry_period_s"] = 1.0
-	exp.attribs["tandh_sampling_period_minutes"] = 5
+	exp.attribs["tandh_sampling_period_minutes"] = 5   # every T&H/temperature sensor the scope has
+	## AI Generated (2026-12-04): a Vimba X Viewer settings file (XML). When set, the
+	## camera is configured from it (fps, size, exposure, gain above are then read
+	## back from the camera, not written) and every value is checked after loading.
+	exp.attribs["camera_settings_file"] = None
+	exp.attribs["sensor_layout"] = {}        # e.g. {"tandh_1": "inside", "temp_mcp": "outside"}
+	exp.attribs["fixed_start"] = True        # chunks start every period exactly, not period + chunk
 	print(Panel(Pretty(exp.attribs), title="Experiment attributes (edit before start_acq())"))
 
 
@@ -236,17 +242,32 @@ def _check_chunk(name):
 def _configure_camera():
 	a = exp.attribs
 	cam = scope.cam
-	cam.config["main"]["size"] = tuple(a["size"])
-	cam.controls["FrameRate"] = a["fps"]
-	cam.controls["ExposureTime"] = a["exposure_us"]
-	cam.controls["AnalogueGain"] = a["analogue_gain"]
 	cam.options["quality"] = a["quality"]
+	if a.get("camera_settings_file"):
+		cam.options["settings_file"] = os.path.expanduser(a["camera_settings_file"])
+	else:
+		cam.options["settings_file"] = None
+		cam.config["main"]["size"] = tuple(a["size"])
+		cam.controls["FrameRate"] = a["fps"]
+		cam.controls["ExposureTime"] = a["exposure_us"]
+		cam.controls["AnalogueGain"] = a["analogue_gain"]
 	cam.open()
 	cam.configure()
 	rb = cam.config.get("readback")
 	if rb:
-		exp.logs.update({"camera_readback": dict(rb)}) if hasattr(exp, "logs") else None
-		print(Panel(Pretty(rb), title="camera settings (read back)"))
+		if a.get("camera_settings_file"):
+			## what the camera does, not what was asked: used for the expected frame count
+			a["fps"] = rb["frame_rate"]
+			a["size"] = [rb["width"], rb["height"]]
+			a["exposure_us"] = rb["exposure_us"]
+			a["analogue_gain"] = round(10 ** (rb["gain_db"] / 20), 4)
+		exp.log_event("camera_settings", attribs={k: v for k, v in rb.items() if k != "settings"})
+		show = {k: v for k, v in rb.items() if k != "settings"}
+		print(Panel(Pretty(show), title="camera settings (read back)"))
+		if rb.get("settings_file_mismatches"):
+			exp.note(f"camera settings file: values that did not take: {rb['settings_file_mismatches']}")
+			print(Panel(f"[red]Settings that did not take: {rb['settings_file_mismatches']}",
+						title="camera settings file"))
 
 
 def capture():
@@ -286,21 +307,69 @@ def capture():
 		exp_.note(f"chunk {n}: {chk['id_gaps']} id gaps, {chk['dropped']} dropped, "
 				  f"{chk['incomplete']} incomplete")
 	print(Panel(Pretty(chk), title=f"chunk {n}"))
+	if hasattr(scope, "pumpset"):
+		try:
+			exp_.log_event("pump_state", attribs={"chunk": n, "state": scope.pumpset.state()})
+		except Exception as e:
+			exp_.note(f"chunk {n}: pump state unreadable: {type(e).__name__}: {e}")
 	if a["sync_files"]:
 		stem = os.path.splitext(name)[0]
 		_tq.put((n, [name, stem + ".tpts", stem + ".frames.csv"]))
 		_state["backlog"] = _tq.qsize()
 
 
+def _sensor_readers():
+	"""{name: callable returning {sensor: {"temp", "humidity"}}} for what the scope has:
+	its own T&H sensor, and a sensor array board's sensorset (all sensors at once)."""
+	readers = {}
+	if hasattr(scope, "tandh"):
+		readers["tandh"] = lambda: {"tandh": scope.tandh.read()}
+	if hasattr(scope, "sensorset"):
+		readers["sensorset"] = lambda: scope.sensorset.read_all()
+	return readers
+
+
+def _num(x):
+	return float(x) if isinstance(x, (int, float)) and not isinstance(x, bool) else None
+
+
 def record_sensor():
-	"""T&H, only if the scope has it."""
-	if not hasattr(scope, "tandh"):
+	"""Every temperature/T&H sensor the scope has, one stream per sensor. A failed or
+	missing reading writes no row and is counted in the sensor_read_failed event."""
+	exp_ = Experiment.current
+	for board, read in _sensor_readers().items():
+		try:
+			reply = read()
+		except Exception as e:
+			exp_.log_event("sensor_read_failed", attribs={"board": board, "error": f"{type(e).__name__}: {e}"})
+			continue
+		for name, v in (reply or {}).items():
+			v = v if isinstance(v, dict) else {}
+			temp, hum = _num(v.get("temp")), _num(v.get("humidity"))
+			if temp is None:
+				continue
+			if name not in exp_.mstreams:
+				exp_.new_measurementstream(name, measurements=["temp", "humidity"])
+			exp_.mstreams[name](temp=temp, humidity=hum)
+
+
+_capturing = threading.Lock()
+
+
+def _capture_job():
+	"""Scheduled entry: run capture() in its own thread, so the schedule counts each
+	period from the chunk's start (the job returns at once). Skips a slot if the
+	previous chunk is still recording."""
+	if not _capturing.acquire(blocking=False):
+		Experiment.current.note("chunk skipped: the previous one is still recording")
 		return
-	try:
-		value = scope.tandh.read()
-	except Exception:
-		value = {"temp": 0, "humidity": 0}
-	Experiment.current.mstreams["tandh"](**value)
+
+	def run():
+		try:
+			capture()
+		finally:
+			_capturing.release()
+	threading.Thread(target=run, daemon=True, name="capture").start()
 
 
 def start_acq():
@@ -319,14 +388,18 @@ def start_acq():
 		t.start()
 		_threads.append(t)
 	exp.schedule.clear()
-	if hasattr(scope, "tandh"):
-		exp.new_measurementstream("tandh", measurements=["temp", "humidity"])
+	if _sensor_readers():
 		record_sensor()
 		exp.schedule.every(a["tandh_sampling_period_minutes"]).minutes.until(
 			timedelta(hours=a["sampling_hours"])).do(record_sensor)
+	if hasattr(scope, "pumpset"):
+		try:
+			exp.log_event("pump_state", attribs={"chunk": None, "state": scope.pumpset.state()})
+		except Exception as e:
+			exp.note(f"pump state unreadable at start: {type(e).__name__}: {e}")
 	capture()
 	exp.schedule.every(a["sampling_period_hours"]).hours.until(
-		timedelta(hours=a["sampling_hours"])).do(capture)
+		timedelta(hours=a["sampling_hours"])).do(_capture_job if a.get("fixed_start", True) else capture)
 	exp.schedule.every(a["sampling_hours"] + a["sampling_period_hours"]).hours.until(
 		timedelta(hours=a["sampling_hours"] + 2)).do(cleanup)
 	exp.note(f"Sampling started: {a['chunk_size_sec']} s every {a['sampling_period_hours']} h "

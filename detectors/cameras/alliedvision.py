@@ -667,7 +667,12 @@ class Camera(AbstractCamera):
 		}
 		self.options = {"quality": 95, "compression": 0, "compress_level": 0,
 						"link_limit_MBps": self.LINK_LIMIT_MBPS, "pixel_format": "Mono8",
-						"encoder_threads": 4}
+						"encoder_threads": 4,
+						## A Vimba X Viewer settings file (File > Save camera settings, XML).
+						## When set, apply() loads it into the camera instead of writing
+						## config/controls, reads every setting back, and records any value
+						## that did not take in config["readback"]["settings_file_mismatches"].
+						"settings_file": None}
 		self.controls = {"ExposureTime": 18 * 1000, "AnalogueGain": 1.0, "AeEnable": False,
 						 "AwbEnable": False, "ColourGains": (0.0, 0.0), "Contrast": 2.0,
 						 "FrameRate": self.DEFAULT_FPS}
@@ -756,6 +761,8 @@ class Camera(AbstractCamera):
 		self.cam.stop()
 		f = self._f
 		c = self.controls
+		if self.options.get("settings_file"):
+			return self._apply_settings_file(restart)
 		## throughput limit first: it bounds the frame rate the camera offers
 		f("DeviceLinkThroughputLimitMode").set("On")
 		lim = f("DeviceLinkThroughputLimit")
@@ -813,6 +820,92 @@ class Camera(AbstractCamera):
 		self.metadata_static = {"ExposureTime": int(rb["exposure_us"]),
 								"AnalogueGain": round(10 ** (rb["gain_db"] / 20), 4),
 								"FrameDuration": int(1e6 / rb["frame_rate"]) if rb["frame_rate"] else None}
+		if restart:
+			self.cam.start()
+		return rb
+
+	## Settings compared after loading a settings file: (feature, selector feature, selector value)
+	SETTINGS_CHECK = (("Width", None, None), ("Height", None, None), ("OffsetX", None, None),
+					  ("OffsetY", None, None), ("PixelFormat", None, None), ("ExposureAuto", None, None),
+					  ("ExposureTime", None, None), ("GainAuto", None, None), ("Gain", "GainSelector", "All"),
+					  ("AcquisitionFrameRateEnable", None, None), ("AcquisitionFrameRate", None, None),
+					  ("DeviceLinkThroughputLimitMode", None, None), ("DeviceLinkThroughputLimit", None, None),
+					  ("Gamma", None, None), ("BlackLevel", "BlackLevelSelector", "All"),
+					  ("ContrastEnable", None, None), ("Sharpness", None, None),
+					  ("BinningHorizontal", "BinningSelector", "Digital"),
+					  ("BinningVertical", "BinningSelector", "Digital"),
+					  ("CorrectionMode", "CorrectionSelector", "DefectPixelCorrection"),
+					  ("ReverseX", None, None), ("ReverseY", None, None), ("SensorShutterMode", None, None),
+					  ("TriggerMode", "TriggerSelector", "FrameStart"))
+
+	@staticmethod
+	def _settings_file_values(path):
+		"""{(feature, selector, selector value): value} from a Vimba X settings XML."""
+		import xml.etree.ElementTree as ET
+		dev = ET.parse(os.path.expanduser(path)).getroot().find("CameraInfo/RemoteDevice")
+		out = {}
+		for el in dev:
+			if el.tag == "Feature":
+				out[(el.get("Name"), None, None)] = el.get("Value")
+			elif el.tag == "SelectorGroup":
+				for sub in el.findall("Feature"):
+					out[(sub.get("Name"), el.get("Name"), el.get("Value"))] = sub.get("Value")
+		return out
+
+	def _apply_settings_file(self, restart):
+		"""Load options["settings_file"] into the camera (Vimba X's own loader, all
+		features except LUTs, as the Viewer saves them), read the result back and
+		take config/controls from it, so get_config() records what is set."""
+		vmbpy = _vmbpy()
+		path = os.path.expanduser(self.options["settings_file"])
+		self.vcam.load_settings(path, vmbpy.PersistType.NoLUT, max_iterations=10)
+		f = self._f
+		want = self._settings_file_values(path)
+		got, mismatches = {}, {}
+		for name, sel, selval in self.SETTINGS_CHECK:
+			try:
+				if sel:
+					f(sel).set(selval)
+				v = f(name).get()
+			except Exception as e:
+				got[name] = f"unreadable: {type(e).__name__}"
+				continue
+			v = str(v).split(".")[-1] if not isinstance(v, (int, float, bool)) else v
+			got[name] = v
+			w = want.get((name, sel, selval))
+			if w is None:
+				continue
+			if isinstance(v, bool):
+				same = v == (w in ("1", "true", "True"))
+			elif isinstance(v, (int, float)):
+				same = abs(float(v) - float(w)) <= max(1e-6, 1e-4 * abs(float(w)))
+			else:
+				same = str(v) == w
+			if not same:
+				mismatches[name] = {"file": w, "camera": v}
+		rb = {"model": self.vcam.get_model(), "serial": self.vcam.get_serial(),
+			  "firmware": f("DeviceFirmwareVersion").get(), "settings_file": path,
+			  "pixel_format": got.get("PixelFormat"),
+			  "width": f("Width").get(), "height": f("Height").get(),
+			  "offset_x": f("OffsetX").get(), "offset_y": f("OffsetY").get(),
+			  "exposure_us": round(f("ExposureTime").get(), 3),
+			  "gain_db": round(f("Gain").get(), 3),
+			  "frame_rate": round(f("AcquisitionFrameRate").get(), 5),
+			  "link_limit_MBps": f("DeviceLinkThroughputLimit").get() / 1e6,
+			  "settings": got, "settings_file_mismatches": mismatches}
+		self.config["readback"] = rb
+		self.config["main"]["size"] = (rb["width"], rb["height"])
+		self.config["sensor"] = {"output_size": (rb["width"], rb["height"])}
+		self.controls.update({"ExposureTime": rb["exposure_us"], "FrameRate": rb["frame_rate"],
+							  "AnalogueGain": round(10 ** (rb["gain_db"] / 20), 4),
+							  "AeEnable": got.get("ExposureAuto") not in ("Off", None)})
+		self.metadata_static = {"ExposureTime": int(rb["exposure_us"]),
+								"AnalogueGain": self.controls["AnalogueGain"],
+								"FrameDuration": int(1e6 / rb["frame_rate"]) if rb["frame_rate"] else None}
+		if mismatches:
+			log.warning(f"TS::Camera::Alvium settings file: values that did not take: {mismatches}")
+		else:
+			log.info(f"TS::Camera::Alvium settings file loaded, all {len(got)} checked values match: {path}")
 		if restart:
 			self.cam.start()
 		return rb
