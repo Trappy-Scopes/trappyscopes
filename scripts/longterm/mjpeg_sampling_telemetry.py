@@ -93,6 +93,14 @@ _state = {"chunk": -1, "file": "", "recording": False, "backlog": 0, "chunks": [
 		  "transfers": []}
 _stop = threading.Event()
 _threads = []
+## AI Generated (2026-12-04): the runs started in this CLI session. Kept across a
+## second exec() of this script (the CLI's namespace is reused), so start_acq() can
+## stop an earlier run's threads. Each run's telemetry and transfer threads get their
+## own stop event and queue as arguments: before this, a second start_acq() in the
+## same session left the first run's transfer worker reading the new queue (it looked
+## the global up on every loop) and moving the new run's chunks into the old run's
+## folder on the file server (2026-12-04, eids 93db4d59c6 / 02f9ce89da).
+_runs = globals().get("_runs", [])
 
 
 def _read(path):
@@ -147,7 +155,8 @@ def _net_tx():
 	return tot
 
 
-def _telemetry(exp_, scope_, period):
+def _telemetry(exp_, scope_, period, stop=None):
+	stop = stop or _stop
 	zones, rails = _thermal_zones(), _power_inputs()
 	path = exp_.newfile("telemetry.csv", abspath=False)
 	cols = (["wall", "state", "chunk", "file_bytes", "cam_frames", "cam_dropped", "cam_incomplete",
@@ -157,7 +166,7 @@ def _telemetry(exp_, scope_, period):
 	with open(path, "w", newline="") as f:
 		w = csv.writer(f)
 		w.writerow(cols)
-		while not _stop.wait(period):
+		while not stop.wait(period):
 			try:
 				cam = scope_.cam.cam
 				tot, idle = _cpu_times()
@@ -192,13 +201,14 @@ def _telemetry(exp_, scope_, period):
 _tq = queue.Queue()
 
 
-def _transfer_worker(exp_):
+def _transfer_worker(exp_, q=None):
+	q = q or _tq
 	path = exp_.newfile("transfers.csv", abspath=False)
 	with open(path, "w", newline="") as f:
 		w = csv.writer(f)
 		w.writerow(["wall", "chunk", "file", "bytes", "seconds", "MBps", "ok"])
 		while True:
-			item = _tq.get()
+			item = q.get()
 			if item is None:
 				return
 			chunk, files = item
@@ -215,7 +225,7 @@ def _transfer_worker(exp_):
 							round(size / 1e6 / dt, 1) if dt else "", ok])
 				f.flush()
 			dt_chunk = time.monotonic() - t_chunk
-			_state["backlog"] = _tq.qsize()
+			_state["backlog"] = q.qsize()
 			_state["transfers"].append({"chunk": chunk, "MB": round(mb_chunk, 1),
 										"seconds": round(dt_chunk, 1), "ok": ok_chunk})
 			exp_.mstreams["transfer"](transfer=f"chunk_{chunk}", MB=round(mb_chunk, 1),
@@ -372,19 +382,38 @@ def _capture_job():
 	threading.Thread(target=run, daemon=True, name="capture").start()
 
 
+def _stop_earlier_runs():
+	"""Stop the telemetry and transfer threads of runs started earlier in this CLI
+	session; queued transfers still finish, into their own run's folder."""
+	for run in list(_runs):
+		alive = [t for t in run["threads"] if t.is_alive()]
+		if alive:
+			print(f"[yellow]Stopping the threads of an earlier run ({run['eid']}): "
+				  f"{[t.name for t in alive]}")
+			run["stop"].set()
+			run["q"].put(None)
+			for t in alive:
+				t.join(timeout=600)
+		_runs.remove(run)
+
+
 def start_acq():
-	global exp, scope
+	global exp, scope, _tq, _stop, _threads
 	exp = Experiment.current
 	scope = ScopeAssembly.current
 	a = exp.attribs
+	_stop_earlier_runs()
+	## this run's own queue, stop event and counters
+	_tq, _stop, _threads = queue.Queue(), threading.Event(), []
+	_state.update(chunk=-1, file="", recording=False, backlog=0, chunks=[], transfers=[])
+	_runs.append({"eid": getattr(exp, "eid", exp.name), "q": _tq, "stop": _stop, "threads": _threads})
 	_configure_camera()
-	_stop.clear()
-	t = threading.Thread(target=_telemetry, args=(exp, scope, a["telemetry_period_s"]),
+	t = threading.Thread(target=_telemetry, args=(exp, scope, a["telemetry_period_s"], _stop),
 						 daemon=True, name="telemetry")
 	t.start()
 	_threads.append(t)
 	if a["sync_files"]:
-		t = threading.Thread(target=_transfer_worker, args=(exp,), daemon=True, name="transfers")
+		t = threading.Thread(target=_transfer_worker, args=(exp, _tq), daemon=True, name="transfers")
 		t.start()
 		_threads.append(t)
 	exp.schedule.clear()
