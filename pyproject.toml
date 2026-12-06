@@ -7,12 +7,16 @@ authors = [
 ]
 readme = "README.md"
 # 3.11: Raspberry Pi OS Bookworm's system Python, which the apt camera stack
-# (picamera2, libcamera) is built for. <3.13: numpy 1.26.4 has no 3.13 wheels.
-requires-python = ">=3.11,<3.13"
+# (picamera2, libcamera) is built for -- the fleet. 3.13: Raspberry Pi OS trixie's
+# system Python (homelab, 2026-12-06), whose apt camera stack is built against
+# numpy 2.x. The locks below are split by Python version so Bookworm installs
+# exactly what it did before; 3.12 is allowed but untested.
+requires-python = ">=3.11,<3.14"
 dependencies = [
     "asciichartpy (>=1.5.25,<2.0.0)",
     "colorama (>=0.4.6,<0.5.0)",
-    "pyyaml (==6.0.1)",
+    "pyyaml (==6.0.1) ; python_version < '3.13'",       # Bookworm/fleet lock
+    "pyyaml (>=6.0.2,<7.0) ; python_version >= '3.13'", # 6.0.1 predates 3.13; trixie apt has 6.0.2
     "confuse (>=2.0.1,<3.0.0)",
     "dill (>=0.4.0,<0.5.0)",
     "smmap (==5.0.1)",
@@ -20,7 +24,9 @@ dependencies = [
     "markdown-it-py (>=3.0.0,<5.0.0)",   # expframework/protocol.py; was only there through rich
     "matplotlib",
     "nanoid (>=2.0.0,<3.0.0)",
-    "numpy (==1.26.4)",          # locked: apt's simplejpeg (picamera2) needs numpy 1.x
+    "numpy (==1.26.4) ; python_version < '3.13'",  # Bookworm: apt's simplejpeg (picamera2) needs numpy 1.x
+    "numpy (>=2.1,<3) ; python_version >= '3.13'", # trixie: apt's picamera2/simplejpeg are built against numpy 2.x;
+                                                   # the venv sees the system's (2.2.4), so nothing is installed
     "openpyxl (>=3.1.5,<4.0.0)",
     "pandas (>=2.3.1,<3.0.0)",
     "pillow (>=11.3.0,<12.0.0)",

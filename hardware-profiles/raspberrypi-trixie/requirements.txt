@@ -1,0 +1,7 @@
+# Tier 1a for Raspberry Pi OS trixie, installed with uv into the venv.
+# No numpy lock here: the venv sees trixie's numpy 2.x (python3-numpy), which
+# apt's picamera2 and simplejpeg are built against. Installing numpy 1.26.4
+# (the Bookworm lock) would shadow it and break the camera stack.
+gpiozero>=2.0
+rpi-lgpio>=0.6          # gpiozero's GPIO backend on recent Pi OS
+smbus2>=0.4             # I2C, for onboard sensors

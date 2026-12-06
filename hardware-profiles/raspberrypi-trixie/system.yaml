@@ -1,0 +1,16 @@
+# Tier 1b for Raspberry Pi OS trixie. Same tools as the Bookworm profile; the
+# camera stack is trixie's own (picamera2 0.3.39, libcamera 0.8 on homelab),
+# NOT the fleet's Bookworm locks. It ships with Raspberry Pi OS; listed so a
+# Lite image gets it too. Unpinned for now: lock it once a trixie version has
+# been checked against the fleet's acquisition scripts.
+
+native:
+  - fim     # terminal image viewer, used by scripts/celltracking, scripts/alignmenttools
+  - rsync   # config sync (launcher/utilities/sync_config.py, via core/sync.py's sync())
+  - rclone  # experiment data sync; SMB needs >= 1.60 (trixie: 1.60.1)
+
+apt_only:
+  - python3-picamera2   # built for the system Python 3.13 and numpy 2.x: the venv must
+  - python3-libcamera   # see system packages (python3 -m venv --system-site-packages)
+
+conda_forge: []

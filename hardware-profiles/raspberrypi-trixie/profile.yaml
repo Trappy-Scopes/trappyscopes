@@ -1,0 +1,6 @@
+# Native hardware profile: Raspberry Pi on Raspberry Pi OS trixie (Debian 13,
+# system Python 3.13). The Bookworm profile (hardware-profiles/raspberrypi)
+# pins Bookworm's exact camera packages, which do not exist on trixie.
+# First used on homelab (Pi 4B), 2026-12-06.
+name: raspberrypi-trixie
+detect: "grep -q 'Raspberry Pi' /proc/device-tree/model 2>/dev/null && grep -q '^VERSION_CODENAME=trixie' /etc/os-release"
