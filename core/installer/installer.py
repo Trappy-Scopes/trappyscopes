@@ -23,11 +23,15 @@ class Installer:
 		core.installer.environment for everything else (uv, PEP 668/venv,
 		hardware-profile discovery and sync).
 		"""
-		print("Installing trappyscopes (editable)...")
-		result = subprocess.run([sys.executable, "-m", "pip", "install", "-e", "."],
-								 check=False)
-		if result.returncode != 0:
-			print("pip install -e . failed -- stopping before touching hardware profiles.")
-			return
+		## AI Generated (2026-12-06): every run also goes to
+		## ~/trappyverse/logs/install_<time>.log (core/installer/installlog.py).
+		from core.installer.installlog import install_log
+		with install_log():
+			print("Installing trappyscopes (editable)...")
+			result = subprocess.run([sys.executable, "-m", "pip", "install", "-e", "."],
+									 check=False)
+			if result.returncode != 0:
+				print("pip install -e . failed -- stopping before touching hardware profiles.")
+				return
 
-		environment.ensure()
+			environment.ensure()

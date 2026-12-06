@@ -335,7 +335,15 @@ def apply_plan(plan, console=None, dry_run=False, extra_pip_args=(), include_con
 # ---------------------------------------------------------------- top ---
 
 def ensure(console=None, dry_run=False):
-	"""The full sequence: env/PEP668 -> uv -> discover+plan+confirm -> apply."""
+	"""The full sequence: env/PEP668 -> uv -> discover+plan+confirm -> apply.
+	Logged to ~/trappyverse/logs/install_<time>.log (one log when called from
+	Installer.do_all(), which already writes one)."""
+	from core.installer.installlog import install_log
+	with install_log():
+		return _ensure(console=console, dry_run=dry_run)
+
+
+def _ensure(console=None, dry_run=False):
 	console = console or Console()
 
 	extra_pip_args = ensure_python_environment(console=console)
