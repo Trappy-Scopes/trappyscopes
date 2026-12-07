@@ -218,6 +218,57 @@ def generate_wallpaper(info, out_path=None, screen_size=None):
 	return out_path
 
 
+
+
+def _run_quiet(command, env, timeout=15):
+	"""AI Generated (2026-12-07): run a wallpaper command, never longer than
+	timeout seconds (a desktop helper that cannot reach the session must not
+	hang the launcher). True on exit code 0."""
+	try:
+		return subprocess.run(command, env=env, timeout=timeout,
+							  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
+	except (subprocess.TimeoutExpired, OSError):
+		return False
+
+
+def _set_swaybg_wallpaper(path, mode="fit"):
+	"""AI Generated (2026-12-07): Raspberry Pi OS (trixie, labwc) with
+	use_swaybg=1 -- write `path` into the desktop-items config(s) pcmanfm-pi
+	reads, then restart swaybg so it redraws. Returns False when that desktop
+	is not in use, so the caller falls back to pcmanfm/gsettings."""
+	cfg_dir = os.path.expanduser("~/.config/pcmanfm/default")
+	general = os.path.join(cfg_dir, "pcmanfm.conf")
+	try:
+		running = subprocess.run(["pgrep", "-x", "labwc"], capture_output=True).returncode == 0
+		uses_swaybg = "use_swaybg=1" in open(general).read()
+	except OSError:
+		return False
+	if not (running and uses_swaybg):
+		return False
+	common = "common_bg=1" in open(general).read()
+	targets = ([os.path.join(cfg_dir, "desktop-items-0.conf")] if common else
+			   sorted(os.path.join(cfg_dir, f) for f in os.listdir(cfg_dir)
+					  if f.startswith("desktop-items-") and f.endswith(".conf")))
+	if not targets:
+		targets = [os.path.join(cfg_dir, "desktop-items-0.conf")]
+	for t in targets:
+		lines = open(t).read().splitlines() if os.path.exists(t) else ["[*]"]
+		keys = {"wallpaper": path, "wallpaper_mode": mode}
+		out = []
+		for line in lines:
+			k = line.split("=", 1)[0]
+			if k in keys:
+				out.append(f"{k}={keys.pop(k)}")
+			else:
+				out.append(line)
+		out += [f"{k}={v}" for k, v in keys.items()]
+		with open(t, "w") as f:
+			f.write("\n".join(out) + "\n")
+	## swaybg exits -> pcmanfm-pi exits -> lwrespawn restarts it with the new file
+	subprocess.run(["pkill", "-x", "swaybg"], capture_output=True)
+	return True
+
+
 def set_wallpaper(path):
 	"""
 	Apply `path` as the actual OS desktop background. Best-effort across
@@ -233,31 +284,43 @@ def set_wallpaper(path):
 		return subprocess.run(["osascript", "-e", script]).returncode == 0
 
 	if system == "Linux":
+		## AI Generated (2026-12-07): Raspberry Pi OS trixie's labwc desktop draws
+		## the background with swaybg, started by pcmanfm-pi from
+		## ~/.config/pcmanfm/default/desktop-items-<output>.conf -- no pcmanfm
+		## process runs, so `pcmanfm --set-wallpaper` started a stray instance
+		## that never returned and hung the launcher (homelab, 2026-12-06).
+		## Write the config there and restart swaybg; lwrespawn brings it back.
+		if _set_swaybg_wallpaper(path):
+			return True
 		## Raspberry Pi OS draws its desktop with pcmanfm (LXDE-pi, X11 or
 		## Wayland) but also ships gsettings, whose GNOME key it ignores -- so
 		## gsettings is used only on a GNOME desktop.
 		desktop = (os.environ.get("XDG_CURRENT_DESKTOP")
 				   or os.environ.get("DESKTOP_SESSION") or "").lower()
 		## Started over SSH: no display variables, so point at the local
-		## desktop session of this user.
+		## desktop session of this user -- whichever Wayland socket exists
+		## (Bookworm's wayfire used wayland-1, labwc uses wayland-0).
 		env = dict(os.environ)
 		env.setdefault("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
 		if "WAYLAND_DISPLAY" not in env and "DISPLAY" not in env:
-			if os.path.exists(os.path.join(env["XDG_RUNTIME_DIR"], "wayland-1")):
-				env["WAYLAND_DISPLAY"] = "wayland-1"
+			sockets = sorted(n for n in os.listdir(env["XDG_RUNTIME_DIR"])
+							 if n.startswith("wayland-") and not n.endswith(".lock")) \
+				if os.path.isdir(env["XDG_RUNTIME_DIR"]) else []
+			if sockets:
+				env["WAYLAND_DISPLAY"] = sockets[0]
 			else:
 				env["DISPLAY"] = ":0"
 		gnome = "gnome" in desktop or "ubuntu" in desktop
 		if shutil.which("gsettings") and (gnome or not shutil.which("pcmanfm")):
 			uri = f"file://{path}"
-			ok = subprocess.run(["gsettings", "set", "org.gnome.desktop.background",
-								  "picture-uri", uri], env=env).returncode == 0
-			subprocess.run(["gsettings", "set", "org.gnome.desktop.background",
-							 "picture-uri-dark", uri], env=env)
+			ok = _run_quiet(["gsettings", "set", "org.gnome.desktop.background",
+							 "picture-uri", uri], env)
+			_run_quiet(["gsettings", "set", "org.gnome.desktop.background",
+						"picture-uri-dark", uri], env)
 			return ok
 		if shutil.which("pcmanfm"):
-			return subprocess.run(["pcmanfm", "--wallpaper-mode=fit",
-									f"--set-wallpaper={path}"], env=env).returncode == 0
+			return _run_quiet(["pcmanfm", "--wallpaper-mode=fit",
+							   f"--set-wallpaper={path}"], env)
 		return False
 
 	if system == "Windows":
