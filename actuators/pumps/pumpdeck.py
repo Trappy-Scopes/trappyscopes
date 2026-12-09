@@ -7,7 +7,11 @@ Written by Claude (Anthropic), 2026-12-02, for the 8+1 pump set
 	          P1     P2    ...   P5+6   P7+8   P9 air
 	POWER     fast mode on/off               green on, dim red off
 	PULSE     slow mode on/off               colour climbs with speed; blinks
-	                                         while pulsing, steady if continuous
+	                                         while pulsing, steady if continuous;
+	                                         shows mL/min (calibrated) or unit
+	                                         speed, the %, and #pulses done
+	clr       zero the pulse count shown     display only -- the board's count
+	                                         is never cleared; the clear is logged
 	SPEED +   +5 % of the slow band          press steps once, hold repeats
 	SPEED -   -5 %                           (0.45 s, then every 0.09 s)
 	now       live unit speed
@@ -16,12 +20,8 @@ Written by Claude (Anthropic), 2026-12-02, for the 8+1 pump set
 Fits 80x24 at full size. Pads shrink from 3 lines to 1 on a smaller terminal,
 so it never refuses to draw ("Window too small") down to about 50x10.
 
-One column per H-BRIDGE, not per pump number. Under the 1 Dec wiring patch
-pumps 5 and 7 are aliases of 6 and 8 (two heads on one bridge), so the deck
-shows "P5+6" and "P7+8" and sends their commands to 6 and 8. A screen with
-separate 5 and 6 columns would let two conflicting commands reach one bridge,
-last write wins, no error. When routes() comes back {} the deck has one column
-per pump with no code change.
+One column per pump. (columns() can still merge pumps that share a bridge,
+but since the 9 Dec 2026 rewiring nothing does: the pool passes no routes.)
 
 Two parts:
 
@@ -93,7 +93,7 @@ class PumpDeck:
 
 	def __init__(self, link, pumpset, numbers, routes=None, roles=None, board=None,
 				 on_command=None, on_marker=None, markers=("BLEACH", "AERATION"),
-				 state_s=STATE_S, tags=None):
+				 state_s=STATE_S, tags=None, flow=None):
 		self.link = link
 		self.pumpset = pumpset
 		self.cols = columns(numbers, routes)
@@ -104,6 +104,8 @@ class PumpDeck:
 		self.on_command = on_command        ## fn(line) after a line went out
 		self.on_marker = on_marker          ## fn(name, on) -> bool
 		self.on_log = None                  ## fn(text, level); the view sets this
+		self.flow = flow                    ## fn(target, percent) -> mL/min or None
+		self._pulse_zero = {}               ## target -> board cycles at the last clr
 		self.markers = dict((m, False) for m in markers)
 		self.state_s = state_s
 
@@ -205,6 +207,44 @@ class PumpDeck:
 		if st.get("mode") == "pulse":
 			text += " " + str(st.get("phase", ""))
 		return text
+
+	def ml_min(self, target):
+		"""mL/min at the current percent, from the calibration; None if uncalibrated."""
+		if self.flow is None:
+			return None
+		try:
+			return self.flow(target, self.percent(target))
+		except Exception:
+			return None
+
+	def cycles(self, target):
+		"""Completed pulses the board counts (since its boot)."""
+		try:
+			return int(self.state(target).get("cycles") or 0)
+		except (TypeError, ValueError):
+			return 0
+
+	def pulses(self, target):
+		"""Pulses since the last clr -- a visual aid only (9 Dec 2026)."""
+		now = self.cycles(target)
+		zero = self._pulse_zero.get(target, 0)
+		if now < zero:                      ## the board rebooted: count from 0
+			self._pulse_zero[target] = zero = 0
+		return now - zero
+
+	def clear_pulses(self, target):
+		"""Zero the displayed count. The board's count is untouched; the clear is
+		recorded like a keypress ("PUMP n COUNT <board cycles>")."""
+		now = self.cycles(target)
+		self._pulse_zero[target] = now
+		line = "PUMP {} COUNT {}".format(target, now)
+		self._note("P{} pulse count cleared at {}".format(target, now))
+		if self.on_command is not None:
+			try:
+				self.on_command(line)
+			except Exception as err:
+				log.debug("pumpdeck on_command failed: %s", err)
+		return now
 
 	def volume_text(self, target):
 		"""Delivered ml per head, or seconds run when there is no calibration."""
@@ -631,14 +671,29 @@ def make_view(ctl, title="pumps", banner=""):
 			c = self.ctl
 
 			def text():
-				second = "cont" if c.state(t).get("continuous") else "{}%".format(c.percent(t))
-				return "{:.3f}\n{}".format(c.unit_speed(t), second)
+				rate = c.ml_min(t)
+				first = ("{:.2f}mL".format(rate) if rate is not None
+						 else "{:.3f}".format(c.unit_speed(t)))
+				if c.state(t).get("continuous"):
+					return "{}\ncont".format(first)
+				return "{}\n{}% #{}".format(first, c.percent(t), c.pulses(t))
 
 			def colour():
 				lit = c.is_pulse(t) and (c.state(t).get("continuous") or _blink_on())
 				return _paint(pulse_colour(c.percent(t), lit=lit))
 
 			return self._pad("PULSE P{}".format(t), text, colour, lambda: c.toggle_pulse(t))
+
+		def _clear(self, t):
+			c = self.ctl
+			if c.is_aeration(t):
+				return self._pad("clr P{}".format(t), lambda: "", lambda: _paint(DARK, bold=False),
+								 lambda: None)
+			pad = self._pad("clr P{}".format(t), lambda: "clr #",
+							lambda: _paint((60, 60, 90), bold=False),
+							lambda: c.clear_pulses(t))
+			pad.window.height = 1
+			return pad
 
 		def _speed(self, t, up):
 			c = self.ctl
@@ -680,10 +735,12 @@ def make_view(ctl, title="pumps", banner=""):
 			rows.append(VSplit([Window(width=LABEL_W, height=1)] + [head(t) for t in targets],
 							   padding=1))
 			for name, make in (("POWER", self._power), ("PULSE", self._pulse),
+							   ("", self._clear),
 							   ("SPD +", lambda t: self._speed(t, True)),
 							   ("SPD -", lambda t: self._speed(t, False))):
 				pads = [make(t) for t in targets]
-				rows.append(VSplit([label(name)] + [p.window for p in pads], padding=1))
+				rows.append(VSplit([label(name, tall=bool(name))] + [p.window for p in pads],
+								   padding=1))
 				grid.append([p.window for p in pads])
 			rows.append(VSplit([label("now", tall=False)] + [
 				Window(FormattedTextControl(lambda t=t: self.safe(lambda: self.ctl.now_text(t),
@@ -721,7 +778,11 @@ def make_view(ctl, title="pumps", banner=""):
 
 
 ## ===================================================================== selection
-def select_pumps(rows, skip=None, air=(), preview=None, title="pumps", reverse=None):
+TEST_SPEEDS = (0.1, 0.2, 0.5, 1.0)
+
+
+def select_pumps(rows, skip=None, air=(), preview=None, title="pumps", reverse=None,
+				 test=None, test_speeds=TEST_SPEEDS):
 	"""The optional screen before the deck: which pumps and air ports are in.
 
 	AI Generated (Claude, Anthropic), 2026-12-02.
@@ -734,6 +795,11 @@ def select_pumps(rows, skip=None, air=(), preview=None, title="pumps", reverse=N
 	            second "dir" row of fwd / REV pads, and the result a "reverse"
 	            entry, {label: [targets]}, for PumpPool.set_direction()
 	            (2026-12-03)
+	test    fn(action, speed) with action "fwd" | "rev" | "stop". Given, a TEST
+	        row drives EVERY mounted pump -- excluded ones and air ports too --
+	        for a wiring check: a speed pad cycling test_speeds, FWD, REV and
+	        STOP. Called from the screen's thread, so it must only queue the
+	        work. Leaving the screen always calls test("stop", ...). (2026-12-09)
 
 	Returns {"skip": {...}, "air": [...]} on START DECK, None on Exit / q.
 	One row per board, in mount order; a pad is a channel (a shared pair is one).
@@ -747,6 +813,7 @@ def select_pumps(rows, skip=None, air=(), preview=None, title="pumps", reverse=N
 	CELL = lambda: Dimension(min=4, preferred=8, weight=1)
 	TALL = lambda: Dimension(min=1, preferred=2)
 	done = {}
+	tst = {"i": 1 if len(test_speeds) > 1 else 0, "on": None}
 
 	class Toggle(Pad):
 		def __init__(self, deck, name, text, colour, tap, width=None):
@@ -799,6 +866,29 @@ def select_pumps(rows, skip=None, air=(), preview=None, title="pumps", reverse=N
 			s = rev.setdefault(label, set())
 			s.symmetric_difference_update({t})
 			self.log("{} {} {}".format(label, t, "reverse" if t in s else "forward"))
+
+		def _test(self, action):
+			speed = test_speeds[tst["i"]]
+			tst["on"] = None if action == "stop" else action
+			self.log("test {} {}".format(action, "" if action == "stop" else speed))
+			self.deck_safe_test(action, speed)
+
+		def deck_safe_test(self, action, speed):
+			try:
+				test(action, speed)
+			except Exception as err:
+				self.log("test {} failed: {}".format(action, err))
+
+		def _test_speed(self):
+			tst["i"] = (tst["i"] + 1) % len(test_speeds)
+			if tst["on"]:
+				self._test(tst["on"])           ## running: apply the new speed now
+
+		def _exit(self):
+			if test is not None and tst["on"]:
+				self.deck_safe_test("stop", 0.0)
+				tst["on"] = None
+			super()._exit()
 
 		def _all(self, on):
 			for r in rows:
@@ -860,6 +950,27 @@ def select_pumps(rows, skip=None, air=(), preview=None, title="pumps", reverse=N
 							   style="#8a8a8a")
 				out.append(VSplit([dname] + dcells, padding=1))
 				grid.append([p.window for p in dirs])
+			if test is not None:
+				spd = self._pad("TEST SPEED", lambda: "test\n{:g}".format(test_speeds[tst["i"]]),
+								lambda: _paint((90, 90, 90)), self._test_speed,
+								width=Dimension(min=6, preferred=10))
+				fwd = self._pad("TEST FWD", lambda: "▶ FWD\nall",
+								lambda: _paint(GREEN if tst["on"] == "fwd" else _scale(GREEN, 0.25)),
+								lambda: self._test("fwd"), width=Dimension(min=6, preferred=10))
+				rvs = self._pad("TEST REV", lambda: "◀ REV\nall",
+								lambda: _paint(DOWN_COL if tst["on"] == "rev"
+											   else _scale(DOWN_COL, 0.25)),
+								lambda: self._test("rev"), width=Dimension(min=6, preferred=10))
+				stp = self._pad("TEST STOP", lambda: "■ STOP\ntest",
+								lambda: _paint((200, 20, 20) if tst["on"] else (90, 20, 20)),
+								lambda: self._test("stop"), width=Dimension(min=6, preferred=10))
+				tname = Window(FormattedTextControl(" test"), width=6, height=1,
+							   style="#8a8a8a")
+				out.append(VSplit([tname] + [p.window for p in (spd, fwd, rvs, stp)] +
+								  [Window(FormattedTextControl(
+									  " every mounted pump", style="#8a8a8a"), height=1)],
+								  padding=1))
+				grid.append([p.window for p in (spd, fwd, rvs, stp)])
 			out.append(Window(FormattedTextControl(lambda: " deck will show: " + (
 				self.safe(lambda: preview(skip, air), default="?") if preview else "")),
 				height=1, style="#c8c8c8"))

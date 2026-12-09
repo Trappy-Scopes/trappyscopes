@@ -22,8 +22,13 @@ class SimPump():
 					fast_speed=0.5,
 					slow_min=0.03, slow_max=0.2,
 					pulse_on_s=5, pulse_off_s=55,
-					continuous=False, slow_speed=None):
+					continuous=False, slow_speed=None, info=None, dead_speed=0.0):
 		self.name = name
+		self.info_ = dict(info or {})
+		## below dead_speed the simulated head moves nothing -- a flow curve
+		## with an intercept, like a real head on tubing. 9 Dec 2026.
+		self.dead_speed = float(dead_speed)
+		self.test_ = None
 		self.devicetype = "sim.pump"
 		self.description = "Simulated peristaltic pump"
 		self.ml_per_min = ml_per_min
@@ -69,6 +74,41 @@ class SimPump():
 	def slow_limits(self):
 		return (self.slow_min_, self.slow_max_)
 
+	## 9 Dec 2026 firmware names. AI Generated (Claude).
+	set_limits = set_slow_limits
+	limits = slow_limits
+
+	def set_direction(self, direction):
+		"""As the firmware: a running pump is stopped when its direction changes."""
+		d = -1 if int(direction) < 0 else +1
+		if d != self.dir:
+			if self.fast_ or self.pulse_:
+				self.stop()
+			self.dir = d
+		return self.dir
+
+	def direction(self):
+		return self.dir
+
+	def run_test(self, speed, direction=+1):
+		self._integrate()
+		self.test_ = (min(1.0, max(0.0, float(speed))), -1 if int(direction) < 0 else +1)
+		return self.test_
+
+	def stop_test(self):
+		self._integrate()
+		self.test_ = None
+		return True
+
+	def is_testing(self):
+		return self.test_ is not None
+
+	def info(self):
+		d = dict(self.info_)
+		d["name"] = self.name
+		d["limits"] = (self.slow_min_, self.slow_max_)
+		return d
+
 	def set_pwm_freq(self, hz):
 		"""No-op in simulation; present so the API matches."""
 		return int(hz)
@@ -81,6 +121,13 @@ class SimPump():
 
 	def pulse_duty(self):
 		return (self.pulse_on_s_, self.pulse_off_s_)
+
+	def set_kick(self, speed, ms=400):
+		self.kick_ = (min(1.0, max(0.0, float(speed))), max(0, int(ms)))
+		return self.kick_
+
+	def kick(self):
+		return getattr(self, "kick_", (0.0, 400))
 
 	def set_continuous(self, flag):
 		self.continuous_ = bool(flag)
@@ -166,6 +213,7 @@ class SimPump():
 
 	def stop(self):
 		self._integrate()
+		self.test_ = None
 		self.fast_ = False
 		self.pulse_ = False
 		self.phase_ = "idle"
@@ -181,6 +229,8 @@ class SimPump():
 
 	## -- state ---------------------------------------------------------------------
 	def mode(self):
+		if self.test_ is not None:
+			return "test"
 		if self.fast_:
 			return "fast"
 		if self.pulse_:
@@ -189,6 +239,8 @@ class SimPump():
 
 	def speed(self):
 		self._advance()
+		if self.test_ is not None:
+			return self.test_[0]
 		if self.fast_:
 			return self.fast_speed_
 		if self.pulse_ and (self.continuous_ or self.phase_ == "on"):
@@ -216,11 +268,14 @@ class SimPump():
 				"percent": self.percent(),
 				"speed": round(self.speed(), 4),
 				"fast_speed": self.fast_speed_,
+				"limits": (self.slow_min_, self.slow_max_),
 				"slow_limits": (self.slow_min_, self.slow_max_),
 				"pulse_duty": (self.pulse_on_s_, self.pulse_off_s_),
 				"continuous": self.continuous_,
+				"kick": self.kick(),
 				"cycles": self.cycles_,
 				"dir": self.dir,
+				"test": self.test_,
 				## simulation-only
 				"flow_ml_min": round(self.flow_ml_min(), 2),
 				"volume_ml": round(self.volume_ml(), 3),
@@ -239,7 +294,7 @@ class SimPump():
 	## -- simulation bookkeeping -----------------------------------------------------
 	def _advance(self):
 		"""Move the pulse phase along using wall clock -- no Timer on the host."""
-		if not self.pulse_ or self.continuous_ or self.fast_:
+		if not self.pulse_ or self.continuous_ or self.fast_ or self.test_ is not None:
 			return
 		now = time.time()
 		while True:
@@ -261,10 +316,10 @@ class SimPump():
 		s = self.speed()
 		if s > 0.0:
 			self._runtime_s += dt
-			self._volume_ml += self.ml_per_min * s * dt / 60.0
+			self._volume_ml += self.ml_per_min * max(0.0, s - self.dead_speed) * dt / 60.0
 
 	def flow_ml_min(self):
-		return self.ml_per_min * self.speed()
+		return self.ml_per_min * max(0.0, self.speed() - self.dead_speed)
 
 	def volume_ml(self):
 		self._integrate()
@@ -280,34 +335,44 @@ class SimPump():
 
 
 class SimPumpSet():
-	"""Mirrors pico_firmware.actuators.peristaltic.PumpSet, plus the unified pump
-	circuits' module-level beep / set_reverse / is_reversed (pico_firmware
-	44e4266). buzzer=False behaves like a board with none fitted: beep() is False.
+	"""Mirrors pico_firmware.actuators.peristaltic.PumpSet (9 Dec 2026): the
+	buzzer, info() and the per-pump verbs live on the set. buzzer=False behaves
+	like a board with none fitted: beep() is False.
 	"""
 
-	def __init__(self, pumps, buzzer=True):
+	def __init__(self, pumps, buzzer=True, info=None):
 		self.pumps = pumps
 		self.buzzer = buzzer
 		self.beeps = 0
+		self.info_ = dict(info or {})
 
 	def beep(self, ms=35):
-		if not self.buzzer:
+		if not self.buzzer or not ms:
 			return False
 		self.beeps += 1
 		return True
 
-	def set_reverse(self, n, flag=True):
-		"""As the firmware: the pump is stopped first, then turned the other way."""
-		pump = self.pumps.get(n)
-		if pump is None:
-			return None
-		pump.stop()
-		pump.dir = -1 if flag else +1
-		return self.is_reversed(n)
+	def info(self):
+		d = dict(self.info_)
+		d["buzzer"] = bool(self.buzzer)
+		d["pumps"] = dict((n, p.info()) for n, p in self.pumps.items())
+		return d
 
-	def is_reversed(self, n):
+	def set_limits(self, n, low, high):
 		pump = self.pumps.get(n)
-		return None if pump is None else pump.dir < 0
+		return None if pump is None else pump.set_limits(low, high)
+
+	def set_direction(self, n, direction):
+		pump = self.pumps.get(n)
+		return None if pump is None else pump.set_direction(direction)
+
+	def run_test(self, n, speed, direction=+1):
+		targets = self.pumps.values() if n is None else [self.pumps.get(n)]
+		return [p.run_test(speed, direction) for p in targets if p is not None]
+
+	def stop_test(self, n=None):
+		targets = self.pumps.values() if n is None else [self.pumps.get(n)]
+		return [p.stop_test() for p in targets if p is not None]
 
 	def __getitem__(self, n):
 		return self.pumps[n]
@@ -320,8 +385,6 @@ class SimPumpSet():
 
 	def command(self, line, beep_ms=0):
 		"""Apply one keypad wire line. Identical semantics to the firmware."""
-		if beep_ms:
-			self.beep(beep_ms)
 		parts = str(line).strip().upper().split()
 		if len(parts) != 4 or parts[0] != "PUMP":
 			return None
@@ -347,16 +410,18 @@ class SimPumpSet():
 			return pump.state()
 		else:
 			return None
+		self.beep(beep_ms)
 		return pump.state()
 
-	def commands(self, lines):
-		return [self.command(line) for line in (lines or [])]
+	def commands(self, lines, beep_ms=0):
+		out = [self.command(line) for line in (lines or [])]
+		self.beep(beep_ms)
+		return out
 
 	def stop_all(self, beep_ms=0):
-		if beep_ms:
-			self.beep(beep_ms)
 		for pump in self.pumps.values():
 			pump.stop()
+		self.beep(beep_ms)
 
 	def set_fast_speed(self, speed):
 		return [p.set_fast_speed(speed) for p in self.pumps.values()]
@@ -370,6 +435,9 @@ class SimPumpSet():
 	def set_continuous(self, flag):
 		return [p.set_continuous(flag) for p in self.pumps.values()]
 
+	def set_kick(self, speed, ms=400):
+		return [p.set_kick(speed, ms) for p in self.pumps.values()]
+
 	def state(self):
 		return dict((n, p.state()) for n, p in self.pumps.items())
 
@@ -378,3 +446,30 @@ class SimPumpSet():
 			pump.deinit()
 
 
+
+
+## AIR band and the per-rig layout, as pico_firmware's pumprig circuits build
+## them (9 Dec 2026). AI Generated (Claude).
+SIM_RIGS = {"8ch": ("8ch_drv8833_pumpctrl", "drv8833", 8),
+			"4ch": ("4ch_drv8833_pumpctrl", "drv8833", 4),
+			"2ch": ("2ch_peristat_kitroniks_vx_shield", "kitronik", 2)}
+
+
+def sim_board(rig, uid=None, ml_per_min=None, head="sim-head", limits=(0.03, 0.20)):
+	"""A SimPumpSet laid out like the firmware circuit for `rig`: pumps 1..n
+	named pump<n>_<rig>, the air pump last as airpump_<rig>. ml_per_min gives
+	each head its own (simulated) flow at full speed."""
+	circuit, driver, count = SIM_RIGS[rig]
+	pumps = {}
+	for n in range(1, count + 1):
+		rate = (ml_per_min or {}).get(n, 2.0 + 0.15 * n) if isinstance(ml_per_min, dict) \
+			else (ml_per_min or 2.0 + 0.15 * n)
+		pumps[n] = SimPump("pump{}_{}".format(n, rig), ml_per_min=rate,
+						   slow_min=limits[0], slow_max=limits[1], dead_speed=0.01,
+						   info={"driver": driver, "head": head, "role": "pump"})
+	air = count + 1
+	pumps[air] = SimPump("airpump_" + rig, ml_per_min=30.0, fast_speed=1.0,
+						 slow_min=0.45, slow_max=1.0, continuous=True,
+						 info={"driver": "dfr0523", "head": "dfrobot-dfr0523", "role": "air"})
+	return SimPumpSet(pumps, info={"circuit": circuit, "rig": rig,
+								   "uid": uid or "sim-" + rig})

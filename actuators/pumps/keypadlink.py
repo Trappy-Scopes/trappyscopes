@@ -42,6 +42,11 @@ def parse_line(line):
 			return None
 	if verb == "LIMIT":
 		return (n, verb, arg)
+	if verb == "COUNT":                  ## deck: pulse count cleared at <board cycles>
+		try:
+			return (n, verb, int(arg))
+		except ValueError:
+			return None
 	return None
 
 

@@ -14,8 +14,8 @@ Five pieces, each usable alone:
 	LinkSupervisor  the lock, the bounded recovery, the health of the link
 	envelope        pushing the speed envelope and reading it back
 
-They were extracted from scripts/chambertests/keypad_pump_control.py and
-scripts/toyexps/keypad_pump_test.py, which had grown two copies of all of it.
+They were extracted from scripts/pumps/keypad_pump_control.py and
+scripts/pumps/keypad_pump_test.py, which had grown two copies of all of it.
 
 LinkSupervisor is the one that matters operationally: nothing else in this
 package is allowed to block on serial from a render or poll loop, and it is the

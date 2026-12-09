@@ -238,5 +238,34 @@ class Screen(unittest.TestCase):
 		self.assertLessEqual(root.preferred_height(80, 24).preferred, 24)
 
 
+class PulseCount(unittest.TestCase):
+	"""2026-12-09: the PULSE pad shows pulses since the last clr; clr is
+	display-only and logged as "PUMP n COUNT <board cycles>"."""
+
+	def test_clear_is_display_only_and_logged(self):
+		ps, link, ctl = rig(routes={})
+		sent = []
+		ctl.on_command = sent.append
+		ctl._states = {1: {"cycles": 7}}
+		self.assertEqual(ctl.pulses(1), 7)
+		ctl.clear_pulses(1)
+		self.assertEqual(ctl.pulses(1), 0)
+		self.assertEqual(sent, ["PUMP 1 COUNT 7"])
+		ctl._states = {1: {"cycles": 10}}
+		self.assertEqual(ctl.pulses(1), 3)
+		self.assertEqual(ps[1].cycles_, 0)            ## nothing sent to the board
+		ctl._states = {1: {"cycles": 1}}              ## board rebooted
+		self.assertEqual(ctl.pulses(1), 1)
+		from actuators.pumps import parse_line
+		self.assertEqual(parse_line("PUMP 1 COUNT 7"), (1, "COUNT", 7))
+
+	def test_flow_shown_when_calibrated(self):
+		ps, link, ctl = rig(routes={})
+		ctl.flow = lambda t, pct: 0.5 + pct / 100.0 if t == 1 else None
+		ctl._states = {1: {"percent": 50}, 2: {"percent": 50}}
+		self.assertAlmostEqual(ctl.ml_min(1), 1.0)
+		self.assertIsNone(ctl.ml_min(2))
+
+
 if __name__ == "__main__":
 	unittest.main()
