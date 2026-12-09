@@ -85,7 +85,7 @@ def set_ch(channels, vals):
 	for ch in channels:
 		global scope
 		for val_idx, ch in enumerate(channels):
-			scope.tree[ch].setV(float(vals[val_idx]))
+			scope[ch].setV(float(vals[val_idx]))   ## 9 Dec 2026: tree entries are subtrees now
 
 
 

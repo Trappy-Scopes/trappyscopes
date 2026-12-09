@@ -16,6 +16,24 @@ from rich.console import Console
 from rich.panel import Panel
 
 
+def shelf_dir():
+	"""Where persistent PhysicalObjects (shelves) live on this branch: the home
+	directory on main (dev moved them to ~/trappyverse/state)."""
+	return os.path.expanduser("~")
+
+
+def shelf_exists(name):
+	"""True when a shelf called `name` was saved before.
+
+	shelve's file names depend on the dbm backend: `name` (gdbm), `name.db`
+	(ndbm/Berkeley) or `name.dat` + `name.dir` (dumb). Before 9 Dec 2026 the
+	proxy re-attach looked only for ~/<name>.db, which never matched on dev.
+	AI Generated (Claude).
+	"""
+	base = os.path.join(shelf_dir(), name)
+	return any(os.path.exists(base + ext) for ext in ("", ".db", ".dat", ".dir"))
+
+
 class PhysicalObject(object):
 	"""
 	Metadata structure representing a physical object.
@@ -28,7 +46,7 @@ class PhysicalObject(object):
 		self.params = self.attribs  ## Aliased
 
 		if persistent:
-			state = shelve.open(os.path.join(os.path.expanduser("~"), name))
+			state = shelve.open(os.path.join(shelf_dir(), name))
 
 			## Current should override state
 			for key, value in self.attribs.items():
