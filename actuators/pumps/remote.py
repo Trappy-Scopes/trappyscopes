@@ -57,32 +57,40 @@ class RemotePumpSet:
 	def numbers(self):
 		return sorted(self._numbers)
 
-	## -- the PumpSet surface -------------------------------------------------
+	## -- the PumpSet surface (pico_firmware 9 Dec 2026: the buzzer, info()
+	## and the per-pump verbs are on the pumpset itself) ----------------------
 	def command(self, line, beep_ms=0):
 		"""One wire line. beep_ms > 0 also blips the board's buzzer, in the same
-		round trip (needs the unified pump circuits' beep())."""
-		if not beep_ms:
-			return self._remote().command(str(line))
-		return self._dev()('(pumpset.command("{}"), beep({}))[0]'.format(
-				str(line).replace('"', ""), int(beep_ms)))
+		round trip."""
+		return self._remote().command(str(line), int(beep_ms or 0))
 
 	def commands(self, lines):
 		return [self.command(ln) for ln in (lines or [])]
 
 	def stop_all(self, beep_ms=0):
-		if not beep_ms:
-			return self._remote().stop_all()
-		return self._dev()("(pumpset.stop_all(), beep({}))[0]".format(int(beep_ms)))
+		return self._remote().stop_all(int(beep_ms or 0))
 
-	## -- the unified pump circuits' module-level API (pico_firmware 44e4266) ----
 	def beep(self, ms=35):
-		return self._dev()("beep({})".format(int(ms)))
+		return self._remote().beep(int(ms))
 
-	def set_reverse(self, n, flag=True):
-		return self._dev()("set_reverse({}, {})".format(int(n), bool(flag)))
+	def info(self):
+		return self._remote().info()
 
-	def is_reversed(self, n):
-		return self._dev()("is_reversed({})".format(int(n)))
+	def set_direction(self, n, direction):
+		return self._remote().set_direction(int(n), -1 if int(direction) < 0 else 1)
+
+	def set_limits(self, n, low, high):
+		return self._remote().set_limits(int(n), float(low), float(high))
+
+	def run_test(self, n, speed, direction=1):
+		return self._remote().run_test(None if n is None else int(n), float(speed),
+									   -1 if int(direction) < 0 else 1)
+
+	def stop_test(self, n=None):
+		return self._remote().stop_test(None if n is None else int(n))
+
+	def set_kick(self, speed, ms=400):
+		return self._remote().set_kick(speed, ms)
 
 	def set_fast_speed(self, speed):
 		return self._remote().set_fast_speed(speed)
@@ -111,7 +119,13 @@ def pump_device(name="pumpset"):
 	own name in trappyconfig.yaml -- the pool names each board that way, since
 	every pump board has a pumpset and only the last one mounted keeps the name.
 	"""
-	obj = getattr(ScopeAssembly.current, name, None)
+	scope = ScopeAssembly.current
+	if scope is None:
+		return None
+	node = scope.tree.get(name)
+	if node is not None and hasattr(node, "device") and isinstance(node, dict):
+		return node.device                   ## a device name: its tree node
+	obj = scope.devices.get(name)
 	if obj is None:
 		return None
 	from hive.processorgroups.micropython import MicropythonDevice

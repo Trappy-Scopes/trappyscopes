@@ -135,6 +135,14 @@ class Dashboard:
 		if self._calib and not refresh:
 			return self._calib
 		out = {}
+		## A pump pool: its pumps' shelves hold the free-flow fits
+		## (actuators/pumps/calibration.py). 9 Dec 2026, AI Generated (Claude).
+		from .pool import PumpPool
+		if isinstance(self.pumpset, PumpPool):
+			for n, fit in self.pumpset.fits().items():
+				out[n] = {"fit": tuple(fit)}
+			self._calib = out
+			return out
 		scope = ScopeAssembly.current
 		for n in (self.pumpset.numbers() if self.pumpset is not None else ()):
 			proxy = getattr(scope, "pump{}".format(n), None)
@@ -166,6 +174,9 @@ class Dashboard:
 		speed = float(st.get("speed") or 0.0)
 		if speed <= 0:
 			return 0.0
+		if calib.get("fit"):                ## free-flow fit: mL/min at this speed
+			slope, intercept = calib["fit"]
+			return max(0.0, slope * speed + intercept)
 		if st.get("mode") == "fast":
 			ref = calib.get("calib_fast_ml_min")
 			at = calib.get("calib_fast_speed") or 1.0

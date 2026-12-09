@@ -1,68 +1,52 @@
-"""AI Generated -- tests for actuators/pumps/pool.py (Claude, 2026-12-02).
+"""AI Generated -- tests for actuators/pumps/pool.py (Claude, 2026-12-02;
+reworked 2026-12-09 for pump tables: no routes, direction as board state,
+pumpset.info(), shelves by pump name, calibrated bands, test runs).
 
 	PYTHONPATH=. python tests/test_pumppool.py -v     (from the repository root)
 """
 
 import os
-import shelve
 import tempfile
-import time
+import threading
 import unittest
 
-from actuators.pumps.simulated import SimPump, SimPumpSet
+from actuators.pumps.simulated import SimPump, SimPumpSet, sim_board
 from actuators.pumps.supervisor import LinkSupervisor
 from actuators.pumps.pool import (PumpBoard, PumpPool, preview, save_selection,
 								  load_selection, selection_rows, reverse_sets,
-								  FirmwareTooOld, is_pump_circuit)
+								  board_reverse, FirmwareTooOld, is_pump_circuit,
+								  board_shelf, close_shelves)
 from actuators.pumps import envelope as env
-
-CIRC = {"8ch": (8, {5: 6, 7: 8}, 9), "4ch": (4, {}, 5), "2ch": (2, {}, 3)}
+from actuators.pumps import calibration as cal
 
 
 class Wire:
+	"""A board's pumpset as the link sees it: records calls, can go down."""
+
 	def __init__(self, ps):
 		self.inner, self.calls, self.down = ps, [], False
-
-	def _go(self, what):
-		if self.down:
-			raise IOError("board gone")
-		self.calls.append(what)
 
 	def __getitem__(self, n):
 		return self.inner[n]
 
-	def command(self, line, beep_ms=0):
-		self._go(("command", line))
-		return self.inner.command(line, beep_ms)
+	def __getattr__(self, verb):
+		fn = getattr(self.inner, verb)
 
-	def state(self):
-		self._go("state")
-		return self.inner.state()
-
-	def stop_all(self, beep_ms=0):
-		self._go("stop_all")
-		return self.inner.stop_all(beep_ms)
-
-	def set_reverse(self, n, flag=True):
-		self._go(("set_reverse", n, flag))
-		return self.inner.set_reverse(n, flag)
-
-	def is_reversed(self, n):
-		return self.inner.is_reversed(n)
+		def call(*args):
+			if self.down:
+				raise IOError("board gone")
+			self.calls.append((verb,) + args)
+			return fn(*args)
+		return call
 
 
 def board(rig, device=None, buzzer=True):
-	n, routes, air = CIRC[rig]
-	pumps = {}
-	for i in range(1, n + 1):
-		if i not in routes:
-			pumps[i] = SimPump(name="pump{}_{}".format(i, rig))
-	for a, b in routes.items():
-		pumps[a] = pumps[b]
-	pumps[air] = SimPump(name="airpump_" + rig, continuous=True)
-	w = Wire(SimPumpSet(pumps, buzzer=buzzer))
-	return PumpBoard(device or "pumps" + rig, rig, range(1, n + 1), routes=routes, air=air,
-					 pumpset=w, uid="u" + rig, link=LinkSupervisor(w, name="t"))
+	sim = sim_board(rig, uid="u" + rig)
+	sim.buzzer = buzzer
+	w = Wire(sim)
+	b = PumpBoard.from_info(device or "pumps" + rig, sim.info(), w)
+	b.link = LinkSupervisor(w, name="t")
+	return b
 
 
 def pool(air=("4ch",), skip=None, beep_ms=35, statedir=None, rigs=("8ch", "4ch", "2ch")):
@@ -73,24 +57,21 @@ def pool(air=("4ch",), skip=None, beep_ms=35, statedir=None, rigs=("8ch", "4ch",
 class Numbering(unittest.TestCase):
 	def test_series(self):
 		bs, p = pool()
-		self.assertEqual(p.numbers(), list(range(1, 16)))
-		self.assertEqual(p.routes(), {5: 6, 7: 8})
+		self.assertEqual(p.numbers(), list(range(1, 16)))   ## 8 + 4 + 2 + AIR
+		self.assertEqual(p.routes(), {})
 		self.assertEqual(p.locate(9), [(bs[1], 1)])
 		self.assertEqual(p.locate(14), [(bs[2], 2)])
 		self.assertEqual(p.AIR, 15)
-		self.assertEqual(p.pump_map()[8]["uid"], "pump1_4ch_u4ch")
+		self.assertEqual(p.pump_map()[8]["name"], "pump1_4ch")
+		self.assertEqual(p.pump_map()[8]["head"], "sim-head")
+		self.assertEqual(p.tags()[9], "4ch·1")
 
-	def test_skip_tomorrow(self):
-		bs, p = pool(skip={"8ch": (5, 6, 7, 8)}, rigs=("8ch", "4ch"))
-		self.assertEqual(p.numbers(), list(range(1, 10)))     ## P1-P8 + AIR
-		self.assertEqual(p.locate(5), [(bs[1], 1)])
-		self.assertEqual(p.routes(), {})
-		self.assertIn("P1-P4 = 8ch 1-4", preview(bs, {"8ch": (5, 6, 7, 8)}, ["4ch"]))
-
-	def test_skipping_one_head_drops_its_bridge(self):
+	def test_skip_any_single_pump(self):
 		bs, p = pool(skip={"8ch": (5,)}, rigs=("8ch",))
-		self.assertEqual(p.numbers(), [1, 2, 3, 4, 5, 6])     ## 1-4, 7+8 -> 5, 6
-		self.assertEqual(p.skipped["8ch"], [5, 6])
+		self.assertEqual(p.numbers(), [1, 2, 3, 4, 5, 6, 7])   ## no bridge pairing
+		self.assertEqual(p.locate(5), [(bs[0], 6)])
+		self.assertEqual(p.skipped["8ch"], [5])
+		self.assertIn("P1-P4 = 8ch 1-4", preview(bs, {"8ch": (5,)}, []))
 
 	def test_mains_has_no_air(self):
 		bs, p = pool(air=())
@@ -99,10 +80,10 @@ class Numbering(unittest.TestCase):
 
 
 class Commands(unittest.TestCase):
-	def test_routed_and_beeped(self):
+	def test_mapped_and_beeped(self):
 		bs, p = pool()
 		p.command("PUMP 10 POWER ON")
-		self.assertIn(("command", "PUMP 2 POWER ON"), bs[1].pumpset.calls)
+		self.assertIn(("command", "PUMP 2 POWER ON", 35), bs[1].pumpset.calls)
 		self.assertTrue(bs[1].pumpset.inner[2].is_fast())
 		self.assertEqual([b.pumpset.inner.beeps for b in bs], [0, 1, 0])
 
@@ -119,8 +100,15 @@ class Commands(unittest.TestCase):
 		for n in (1, 9, 13):
 			p.command("PUMP {} POWER ON".format(n))
 		bs[1].pumpset.inner[5].fast_on()                     ## an unused air port
+		bs[2].pumpset.inner[1].run_test(0.5, -1)             ## a test run
 		self.assertTrue(p.stop_all())
 		self.assertFalse(any(pp.running() for b in bs for pp in b.pumpset.inner.pumps.values()))
+
+	def test_each_board_beeps(self):
+		"""Two boards with the same object names: each buzzer is its own."""
+		bs, p = pool(rigs=("8ch", "2ch"))
+		p.beep()
+		self.assertEqual([b.pumpset.inner.beeps for b in bs], [1, 1])
 
 	def test_silent_and_no_buzzer(self):
 		bs, p = pool(beep_ms=0)
@@ -142,9 +130,9 @@ class Commands(unittest.TestCase):
 
 	def test_envelope_push(self):
 		bs, p = pool(air=("4ch",))
-		envl = dict((n, {"fast_speed": 0.5, "slow_min": 0.03, "slow_max": 0.2,
-						 "slow_speed": 0.081}) for n in p.numbers() if n != p.AIR)
-		envl[p.AIR] = {"fast_speed": 1.0, "slow_min": 0.45, "slow_max": 1.0, "slow_speed": 1.0}
+		envl = dict((n, {"fast_speed": 0.5, "slow_min": 0.03, "slow_max": 0.2})
+					for n in p.numbers() if n != p.AIR)
+		envl[p.AIR] = {"fast_speed": 1.0, "slow_min": 0.45, "slow_max": 1.0}
 		applied, missing = env.push(envl, p, p, numbers=[1, 6, 9, p.AIR], emit=lambda *a: None)
 		self.assertEqual(missing, {})
 		self.assertEqual(bs[1].pumpset.inner[1].fast_speed(), 0.5)
@@ -153,33 +141,101 @@ class Commands(unittest.TestCase):
 		self.assertEqual(sum(b.pumpset.inner.beeps for b in bs), 0)
 
 
+class TestRuns(unittest.TestCase):
+	def test_every_mounted_pump_even_skipped(self):
+		bs, p = pool(skip={"8ch": (1, 2, 3)}, air=())
+		self.assertEqual(p.test_all(0.2, -1, stagger_s=0), [])
+		for b in bs:
+			for pump in b.pumpset.inner.pumps.values():
+				self.assertEqual(pump.state()["test"], (0.2, -1))
+		self.assertEqual(p.stop_test(), [])
+		self.assertFalse(any(pp.running() for b in bs for pp in b.pumpset.inner.pumps.values()))
+
+	def test_test_keeps_the_mode(self):
+		bs, p = pool(rigs=("2ch",), air=())
+		p.command("PUMP 1 PULSE ON")
+		p.test_all(1.0, +1, stagger_s=0)
+		self.assertEqual(bs[0].pumpset.inner[1].mode(), "test")
+		p.stop_test()
+		self.assertEqual(bs[0].pumpset.inner[1].mode(), "pulse")
+
+
 class Direction(unittest.TestCase):
+	def setUp(self):
+		self.d = tempfile.mkdtemp()
+
+	def tearDown(self):
+		close_shelves()
+
 	def test_only_on_change_and_shelved(self):
-		d = tempfile.mkdtemp()
-		bs, p = pool(statedir=d)
+		bs, p = pool(statedir=self.d)
 		got = p.set_direction({"8ch": "all"})
 		self.assertTrue(got[("8ch", 6)])
 		self.assertFalse(got[("4ch", 1)])
+		self.assertEqual(board_reverse(bs)["8ch"], list(range(1, 9)))
 		bs[0].pumpset.inner[1].fast_on()
 		bs[0].pumpset.calls.clear()
 		p.set_direction({"8ch": "all"})                       ## already so: no stop
 		self.assertTrue(bs[0].pumpset.inner[1].is_fast())
-		self.assertFalse([c for c in bs[0].pumpset.calls if c[0] == "set_reverse"])
+		self.assertFalse([c for c in bs[0].pumpset.calls if c[0] == "set_direction"])
 		self.assertEqual(sum(b.pumpset.inner.beeps for b in bs), 0)
-		with shelve.open(os.path.join(d, "pump5_8ch_u8ch"), flag="r") as s:
-			self.assertTrue(s["reversed"])
-			self.assertEqual(s["number"], 5)
+		s = board_shelf(bs[0], 5, self.d, bs)
+		self.assertTrue(s["reversed"])
+		self.assertEqual(s["number"], 5)
+		self.assertEqual(s["head"], "sim-head")
+		self.assertTrue(os.path.exists(os.path.join(self.d, "pump5_8ch")) or
+						any(f.startswith("pump5_8ch") for f in os.listdir(self.d)))
 
 	def test_selection_remembered(self):
-		d = tempfile.mkdtemp()
 		bs, p = pool(rigs=("8ch", "4ch"))
-		self.assertIsNone(load_selection(bs, d))
-		save_selection(bs, {"8ch": [5, 6, 7, 8]}, ["4ch"], d)
-		skip, air = load_selection(bs, d)
-		self.assertEqual(skip, {"8ch": [6, 8]})              ## bridge targets
+		self.assertIsNone(load_selection(bs, self.d))
+		save_selection(bs, {"8ch": [5, 7]}, ["4ch"], self.d)
+		skip, air = load_selection(bs, self.d)
+		self.assertEqual(skip, {"8ch": [5, 7]})
 		self.assertEqual(air, ["4ch"])
-		self.assertEqual(PumpPool(bs, air=air, skip=skip).numbers(), list(range(1, 10)))
-		self.assertEqual(selection_rows(bs)[0]["cols"][4], (6, "5+6"))
+		self.assertEqual(PumpPool(bs, air=air, skip=skip).numbers(), list(range(1, 12)))
+		self.assertEqual(selection_rows(bs)[0]["cols"][4], (5, "5"))
+
+	def test_same_rig_twice_gets_device_keys(self):
+		a, b = board("2ch", device="left"), board("2ch", device="right")
+		save_selection([a, b], {"left": [1]}, [], self.d)
+		self.assertTrue(any(f.startswith("pump1_2ch__left") for f in os.listdir(self.d)))
+
+
+class Calibrated(unittest.TestCase):
+	def setUp(self):
+		self.d = tempfile.mkdtemp()
+
+	def tearDown(self):
+		close_shelves()
+
+	def _calibrate(self, b, local, slope, intercept, head=None):
+		s = board_shelf(b, local, self.d)
+		safe = (0.03, 0.20)
+		pts = [(sp, slope * sp + intercept) for sp in cal.run_speeds(safe)]
+		cal.add(s, cal.record(pts, 120, head or b.head(local), safe))
+
+	def test_same_percent_same_flow(self):
+		bs, p = pool(rigs=("2ch",), air=(), statedir=self.d)
+		self._calibrate(bs[0], 1, 10.0, 0.0)          ## 0.3 .. 2.0 mL/min
+		self._calibrate(bs[0], 2, 20.0, -0.2)         ## 0.4 .. 3.8 mL/min
+		got = p.bands()
+		self.assertAlmostEqual(got["flow"][0], 0.4)
+		self.assertAlmostEqual(got["flow"][1], 2.0)
+		self.assertTrue(got[1]["calibrated"] and got[2]["calibrated"])
+		for n, (slope, b0) in ((1, (10.0, 0.0)), (2, (20.0, -0.2))):
+			lo, hi = got[n]["band"]
+			self.assertAlmostEqual(slope * lo + b0, 0.4, places=3)
+			self.assertAlmostEqual(slope * hi + b0, 2.0, places=3)
+		self.assertEqual(set(p.fits()), {1, 2})
+
+	def test_uncalibrated_and_stale_head(self):
+		bs, p = pool(rigs=("2ch",), air=(), statedir=self.d)
+		self._calibrate(bs[0], 1, 10.0, 0.0, head="old-head")
+		got = p.bands()
+		self.assertFalse(got[1]["calibrated"])
+		self.assertEqual(got[1]["band"], (0.03, 0.20))
+		self.assertIsNone(got["flow"])
 
 
 class FakePico:
@@ -192,26 +248,32 @@ class FakePico:
 	def __call__(self, expr, timeout=10):
 		return eval(expr, self.g)
 
+	def emit_proxy(self, obj):
+		pico = self
+
+		class P:
+			def __getattr__(self, verb):
+				return lambda *a: getattr(eval(obj, pico.g), verb)(*a)
+		return P()
+
 
 def kitronik(circuit="2ch_peristat_kitroniks_vx_shield", running=True, api=True, rig="2ch"):
-	board = type("board", (), {"circuit_id": circuit, "name": "pico_pumps_2ch"})
-	g = {"board": board}
+	board_ = type("board", (), {"circuit_id": circuit, "name": "pico_pumps_2ch"})
+	g = {"board": board_}
 	if running:
-		ps = SimPumpSet({1: SimPump(name="pump1_" + rig), 2: SimPump(name="pump2_" + rig),
-						 3: SimPump(name="airpump_" + rig)})
-		g.update(pumpset=ps, routes=lambda: {})
-		if api:
-			g["set_reverse"] = ps.set_reverse
-			g["RIG"] = rig
+		ps = sim_board(rig)
+		ps.info_["circuit"] = circuit
+		if not api:
+			ps = type("OldPumpSet", (), {"state": lambda self: {}})()
+		g.update(pumpset=ps)
 	return FakePico(**g)
 
 
 class Probe(unittest.TestCase):
-	"""2026-12-03: a pump board is any board with a pumpset."""
-
 	def test_listed_circuit(self):
 		b = PumpBoard.probe("pico_pumps_2ch", kitronik())
 		self.assertEqual((b.rig, b.numbers, b.air), ("2ch", [1, 2], 3))
+		self.assertEqual(b.pumpset.numbers(), [1, 2, 3])
 
 	def test_unlisted_circuit_still_joins(self):
 		b = PumpBoard.probe("pico_pumps_2ch", kitronik(circuit="kitronik_rebuild_v3"))
@@ -235,6 +297,21 @@ class Probe(unittest.TestCase):
 		self.assertFalse(is_pump_circuit(None))
 
 
+class DeepClean(unittest.TestCase):
+	def test_sequence_and_stop(self):
+		from actuators.pumps.cleaning import deep_clean
+		bs, p = pool(rigs=("2ch",), air=())
+		done = deep_clean(p, [1], base=0.5, cycles=2, fwd_s=0, rev_s=0, gap_s=0)
+		self.assertEqual(done, 2)
+		calls = [c for c in bs[0].pumpset.calls if c[0] in ("run_test", "stop_test")]
+		self.assertEqual(calls[0], ("run_test", 1, 0.5, 1))
+		self.assertEqual(calls[2], ("run_test", 1, 1.0, -1))     ## 0.5 x 3, clamped
+		self.assertEqual(bs[0].pumpset.inner[1].mode(), "idle")
+		stop = threading.Event()
+		stop.set()
+		self.assertEqual(deep_clean(p, [1], cycles=5, stop=stop), 0)
+
+
 class Screen(unittest.TestCase):
 	def test_thirteen_columns_fit_80x24(self):
 		import io
@@ -243,7 +320,7 @@ class Screen(unittest.TestCase):
 		from prompt_toolkit.input import create_pipe_input
 		from prompt_toolkit.output.vt100 import Vt100_Output
 		from actuators.pumps.pumpdeck import PumpDeck, make_view
-		bs, p = pool()
+		bs, p = pool(rigs=("8ch", "4ch"))
 		ctl = PumpDeck(p, p, p.numbers(), routes=p.routes(), roles=p.roles(), tags=p.tags())
 		self.assertEqual(len(ctl.targets()), 13)
 		out = io.StringIO()
@@ -256,7 +333,7 @@ class Screen(unittest.TestCase):
 		text = out.getvalue()
 		self.assertNotIn("too small", text)
 		self.assertIn("AIR", text)
-		self.assertIn("P13", text)
+		self.assertIn("P12", text)
 
 	def test_selector_start(self):
 		from prompt_toolkit.application import create_app_session
@@ -275,15 +352,13 @@ class Screen(unittest.TestCase):
 		self.assertEqual(got, {"skip": {"8ch": [1]}, "air": ["8ch"]})
 
 	def test_selector_direction_row(self):
-		"""2026-12-03: a fwd / REV row under each board; the result feeds
-		set_direction() as it is."""
 		from prompt_toolkit.application import create_app_session
 		from prompt_toolkit.input import create_pipe_input
 		from prompt_toolkit.output import DummyOutput
 		from actuators.pumps.pumpdeck import select_pumps
 		bs, p = pool(rigs=("8ch", "4ch"))
 		start = reverse_sets(bs, {"8ch": [1, 2, 3, 5, 6, 7, 8, "air"]})
-		self.assertEqual(start, {"8ch": [1, 2, 3, 6, 8, 9], "4ch": []})
+		self.assertEqual(start, {"8ch": [1, 2, 3, 5, 6, 7, 8, 9], "4ch": []})
 		with create_pipe_input() as inp, create_app_session(input=inp, output=DummyOutput()):
 			inp.send_text("\x1b[B")              ## 8ch dir row
 			for _ in range(3):
@@ -299,12 +374,32 @@ class Screen(unittest.TestCase):
 				inp.send_text("\x1b[C")          ## START DECK
 			inp.send_text(" ")
 			got = select_pumps(selection_rows(bs), air=["8ch"], reverse=start)
-		self.assertEqual(got["reverse"], {"8ch": [1, 2, 4, 6, 8, 9], "4ch": []})
+		self.assertEqual(got["reverse"], {"8ch": [1, 2, 4, 5, 6, 7, 8, 9], "4ch": []})
 		self.assertEqual(got["skip"], {})
 		p.set_direction(got["reverse"])
 		inner = bs[0].pumpset.inner
-		self.assertEqual(sorted(n for n in inner.pumps if inner.is_reversed(n)),
-						 [1, 2, 4, 5, 6, 7, 8, 9])
+		self.assertEqual(sorted(n for n in inner.pumps if inner[n].direction() < 0),
+						 [1, 2, 4, 5, 6, 7, 8, 9])   ## the start spec had "air": 9 too
+
+	def test_selector_test_row_and_exit_stops(self):
+		"""2026-12-09: TEST row -- speed cycles, FWD / REV / STOP call test();
+		leaving stops a running test."""
+		from prompt_toolkit.application import create_app_session
+		from prompt_toolkit.input import create_pipe_input
+		from prompt_toolkit.output import DummyOutput
+		from actuators.pumps.pumpdeck import select_pumps
+		bs, p = pool(rigs=("2ch",))
+		seen = []
+		with create_pipe_input() as inp, create_app_session(input=inp, output=DummyOutput()):
+			inp.send_text("\x1b[B")              ## test row: TEST SPEED
+			inp.send_text(" ")                   ## 0.2 -> 0.5
+			inp.send_text("\x1b[C")
+			inp.send_text(" ")                   ## FWD
+			inp.send_text("\x1b[C")
+			inp.send_text(" ")                   ## REV
+			inp.send_text("q")
+			select_pumps(selection_rows(bs), test=lambda a, s: seen.append((a, s)))
+		self.assertEqual(seen, [("fwd", 0.5), ("rev", 0.5), ("stop", 0.0)])
 
 
 if __name__ == "__main__":
