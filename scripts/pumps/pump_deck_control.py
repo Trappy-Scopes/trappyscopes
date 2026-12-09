@@ -1,39 +1,43 @@
 """Drive every pump Pico on the scope from one touchscreen deck. REAL PUMPS.
 
-AI Generated -- written by Claude (Anthropic), 2026-12-02. The keypad cannot
-address this many pumps, so the deck (actuators/pumps/pumpdeck.py) puts the same
-layout on the Pi's touchscreen. The rehearsal twin is
-scripts/toyexps/pump_deck_test.py.
+AI Generated -- written by Claude (Anthropic), 2026-12-02; reworked 2026-12-09
+for pico_firmware's pump tables (76b6ea8) and the scope's device trees. The
+rehearsal twin, scripts/pumps/pump_deck_test.py, runs THIS file against
+simulated boards.
 
-Every pump Pico runs one of pico_firmware's unified pump circuits (44e4266 or
-later): 2ch_peristat_kitroniks_vx_shield, 4ch_drv8833_pumpctrl or
-8ch_drv8833_pumpctrl. connect() finds them in mount order -- the order of
-devices: in trappyconfig.yaml -- and numbers their perfusion pumps 1..n across
-all boards (actuators/pumps/pool.py). The air pump is AIR, not numbered: it goes
-to the board(s) named in AIR, all of them at once; none means mains.
+Every pump Pico runs one of pico_firmware's pump circuits (2ch Kitronik, 4ch or
+8ch DRV8833). Each is its own subtree on the scope (scope.tree["<pico>"]), so
+two boards' `pumpset` and `buzzer` never overwrite each other. connect() finds
+them in mount order -- the order of devices: in trappyconfig.yaml -- and numbers
+their perfusion pumps 1..n across all boards (actuators/pumps/pool.py). The air
+pump is AIR, not numbered: it goes to the board(s) named in AIR, all at once;
+none means mains.
 
 	create_exp()     make the experiment record
-	connect()        find the pump boards, set direction, push the envelope
-	select()         OPTIONAL: pick which pumps and air ports are in, and which way
-	                 each channel turns (fwd / REV, this session), then the deck
-	deck()           the deck -- all pumps (less SKIP) unless select() chose
+	connect()        find the pump boards, push bands and envelope, preflight
+	select()         OPTIONAL: pick pumps, air ports and direction (saved on the
+	                 boards), test every mounted pump (FWD / REV), then the deck
+	deck()           the deck: POWER / PULSE (mL/min or speed, %, #pulses) /
+	                 clr / SPD+ / SPD-
 	status()         one-shot table
 	stop()           stop the pumps, close the record
 	panic()          stop everything, now, no questions
 
 	air("4ch")       which board's air port has the head;  air()  = mains
-	pump_map()       pool number -> board, local number, uid
-	set_direction()  re-apply REVERSE (connect() and every recovery do it)
-	link()           link health;  resume()  retries a DOWN link
-	envelope()       show it;  set_envelope(3, fast_speed=0.4)  changes it
-	reset_board("8ch")  reboot one pump Pico (its pumps pause ~3 s)
-	bleach_clean()   / media_aeration()  log a marker phase from the console;
-	                 (False) logs its end. Also the BLEACH / AERATION pads.
+	pump_map()       pool number -> board, local number, name, head
+	bands()          each pump's band: calibrated (same % = same mL/min) or safe
+	set_safe(3, 0.05, 0.2)  change pump 3's safe range (its shelf), re-push
+	test("fwd", 0.2) / test("stop")   the select() test from the console
+	deep_clean([1, 2], base=0.5, cycles=5)  /  stop_clean()
+	link();  resume();  reset_board("8ch")
+	bleach_clean() / media_aeration()  log a marker phase; (False) logs its end
 
-Rules kept from keypad_pump_control.py: the board owns the pumps and keeps them
-running without the host; the host owns the speed envelope and pushes it on
-every connect(); nothing on the screen's thread touches a serial link. Every
-command beeps on the board that took it.
+The board keeps the last state each pump was set to -- modes, speed, direction
+-- and its limits, across a power cycle. The host keeps everything else on
+each pump's shelf (its name, e.g. pump3_8ch): head, safe range, selection,
+direction and calibration (scripts/pumps/pump_calibration.py). Nothing on
+the screen's thread touches a serial link. Every command beeps on the board
+that took it.
 
 author: Yatharth Bhasin
 date: 02-December-2026
@@ -41,6 +45,7 @@ licence: MIT Licence
 """
 
 import logging as log
+import queue
 import threading
 import time
 
@@ -52,33 +57,39 @@ from expframework.experiment import Experiment
 
 from actuators.pumps import Dashboard, parse_line
 from actuators.pumps import envelope as env
+from actuators.pumps import calibration as cal
+from actuators.pumps.cleaning import deep_clean as _deep_clean
 from actuators.pumps.remote import hard_reset
 from actuators.pumps.pool import (PumpBoard, PumpPool, FirmwareTooOld, selection_rows,
 								  preview, save_selection, load_selection, reverse_sets,
-								  is_pump_circuit)
+								  board_reverse, is_pump_circuit, STATEDIR as _STATEDIR)
 from actuators.pumps.pumpdeck import PumpDeck, open_deck, columns, select_pumps
 
 ## ---------------------------------------------------------------- settings
-## Perfusion, every board type: fast 0.5; pulses 5 s on / 55 s off at 0.081
-## (30% of the 0.03-0.20 band); no kick (a pressure transient into the chip).
-## Air: the DFR0523, as on the keypad rig -- a torque floor near 0.5, so it is
-## never turned down. Set here, not in the firmware: connect() pushes them.
-PERFUSION = {"fast_speed": 0.5, "slow_min": 0.03, "slow_max": 0.20,
-			 "slow_speed": 0.081, "pulse_duty": (5, 55),
+## Perfusion, every board type: fast 0.5; pulses 5 s on / 55 s off; no kick (a
+## pressure transient into the chip). The pulse BAND is not set here: each
+## pump gets its calibrated band (same % = same mL/min) or its safe range,
+## from its shelf -- see bands(). The pulse SPEED is not pushed either: the
+## board keeps the last one set.
+## Air: the DFR0523 -- a torque floor near 0.5, so it is never turned down.
+PERFUSION = {"fast_speed": 0.5, "pulse_duty": (5, 55),
 			 "continuous": False, "kick": (0.0, 0)}
-AIRPUMP   = {"fast_speed": 1.0, "slow_min": 0.45, "slow_max": 1.0,
-			 "slow_speed": 1.0, "continuous": True, "kick": (1.0, 1000)}
+AIRPUMP   = {"fast_speed": 1.0, "continuous": True, "kick": (1.0, 1000)}
 
-## Keys are a board type (rig tag) or a trappyconfig device name; a device wins.
-## 3 Dec: 8ch pump 4 left forward -- it does not turn reversed (BIN2 / GP14
-## suspect). Back to "all" once board2 is checked. AI Generated (Claude).
-REVERSE = {"8ch": [1, 2, 3, 5, 6, 7, 8]}    ## "all" or [local numbers, "air"]
+## Direction is saved on the boards and chosen in select(). None keeps what the
+## boards have; {"8ch": "all"} or {"8ch": [1, 2, "air"]} forces it on connect().
+REVERSE = None
 AIR     = ("8ch",)                  ## air ports with a head on them; () = mains
-SKIP    = {}                        ## e.g. {"8ch": (5, 6, 7, 8)} -- left off the deck
+SKIP    = {}                        ## e.g. {"8ch": (5, 6)} -- left off the deck
 BEEP_MS = 35                        ## every command; 0 = silent
+TEST_SPEEDS = (0.1, 0.2, 0.5, 1.0)  ## the select() test row's speed pad
 
 MARKERS = {"BLEACH": "bleach_clean",       ## tubes in bleach, circulated on fast
 		   "AERATION": "media_aeration"}   ## aeration of media/water
+
+## pump_deck_test.py sets PUMPS_SIMULATED / PUMPS_STATEDIR before running this file.
+SIMULATED = bool(globals().get("PUMPS_SIMULATED", False))
+STATEDIR = globals().get("PUMPS_STATEDIR") or _STATEDIR
 
 ## ---------------------------------------------------------------- state
 scope  = None
@@ -88,32 +99,47 @@ POOL   = None                  ## PumpPool: what the deck drives
 BOARD  = None                  ## Dashboard: run-time integrator
 DECK   = None
 ENVELOPE = {}
+BANDS  = {}
 CONSOLE = Console()
+_WORK = queue.Queue()          ## test runs and deep cleans: off the screen's thread
+_CLEAN_STOP = threading.Event()
 
 
 def emit(msg):
 	CONSOLE.print(msg)
 
 
+def _worker():
+	while True:
+		fn, args = _WORK.get()
+		try:
+			fn(*args)
+		except Exception as err:
+			log.error("pump worker: %s", err)
+
+
+threading.Thread(target=_worker, name="pumps-worker", daemon=True).start()
+
+
 ## ---------------------------------------------------------------- setup
 def create_exp():
 	global exp, scope
 	scope = ScopeAssembly.current
-	exp = Experiment.Construct(["pump", "deck", "control"],
+	exp = Experiment.Construct(["pump", "deck", "sim" if SIMULATED else "control"],
 								user=True, eid=True, date=True, time=True,
 								scopeid=True)
 	exp.new_measurementstream("keypress",
 								measurements=["pump", "verb", "value", "applied_speed"])
-	exp.attribs["simulated"] = False
-	exp.attribs["fluid_moved"] = True
+	exp.attribs["simulated"] = SIMULATED
+	exp.attribs["fluid_moved"] = not SIMULATED
 	exp.attribs["input"] = "touchscreen deck"
 	emit("[green]Experiment ready.[/] Now run connect().")
 	return exp
 
 
 def _on_incident(inc):
-	if inc.get("recovered") and POOL is not None:
-		## the board may have rebooted under the link: put the direction back
+	if inc.get("recovered") and POOL is not None and REVERSE is not None:
+		## the board keeps its direction now; only a forced REVERSE is re-applied
 		threading.Thread(target=set_direction, kwargs={"quiet": True},
 						 daemon=True).start()
 	if exp is None:
@@ -124,11 +150,8 @@ def _on_incident(inc):
 
 def _start_circuit(name, dev):
 	"""A Pico with a pump circuit id but no pumps: its circuit has not run on this
-	connection. The CLI's connect soft-resets it into the raw REPL, which skips
-	main.py, and only runs main.py when the device has exec_main: True in
-	trappyconfig.yaml -- and main.py prints a circuit that fails and carries on.
-	Run main.py once, as the mount would have, then put its pumps on the scope.
-	AI Generated (Claude), 2026-12-03."""
+	connection (the device needs exec_main: True in trappyconfig.yaml). Run
+	main.py once, as the mount would have, and refresh its tree."""
 	cid = dev('getattr(globals().get("board"), "circuit_id", None)')
 	if not is_pump_circuit(cid):
 		return False
@@ -145,7 +168,7 @@ def _start_circuit(name, dev):
 				name, out[out.index("init failed"):][:800]))
 		return False
 	try:
-		dev.handshake()                      ## pumpN_<rig> on the scope, as at mount
+		dev.handshake()                      ## refreshes scope.tree[name]
 	except Exception as err:
 		emit("[yellow]{}: handshake failed:[/] {}".format(name, err))
 	emit("[green]{}: circuit started.[/] [dim]Set exec_main: True for it in "
@@ -155,7 +178,7 @@ def _start_circuit(name, dev):
 
 def _find_boards():
 	"""Every connected Pico with a pumpset, in mount order. Says why any other
-	Pico is left out -- nothing is dropped silently (2026-12-03)."""
+	Pico is left out -- nothing is dropped silently."""
 	from hive.processorgroups.micropython import MicropythonDevice
 	boards = []
 	for name, dev in list(scope.devices.items()):
@@ -166,9 +189,9 @@ def _find_boards():
 				 "board, every pump number after it has SHIFTED.".format(name))
 			continue
 		try:
-			b = PumpBoard.probe(name, dev)
+			b = PumpBoard.probe(name, dev, node=scope.tree.get(name))
 			if b is None and _start_circuit(name, dev):
-				b = PumpBoard.probe(name, dev)
+				b = PumpBoard.probe(name, dev, node=scope.tree.get(name))
 		except FirmwareTooOld as err:
 			emit("[red]{}[/]".format(err))
 			continue
@@ -183,52 +206,76 @@ def _find_boards():
 	return boards
 
 
+def _flow(target, pct):
+	"""mL/min at pct on the common calibrated scale; None if uncalibrated."""
+	got = BANDS.get(target) or {}
+	if not got.get("calibrated") or not BANDS.get("flow"):
+		return None
+	return cal.flow_at_percent(BANDS["flow"], pct)
+
+
 def _build(skip, air):
-	"""The pool, the dashboard and the deck for one choice of pumps."""
-	global POOL, BOARD, DECK, ENVELOPE
+	"""The pool, the bands, the dashboard and the deck for one choice of pumps."""
+	global POOL, BOARD, DECK, ENVELOPE, BANDS
 	if DECK is not None:
 		DECK.stop()
-	POOL = PumpPool(BOARDS, air=tuple(air), skip=skip, beep_ms=BEEP_MS)
-	ENVELOPE = dict((n, dict(PERFUSION)) for n in POOL.numbers() if n != POOL.AIR)
-	if POOL.air:
-		ENVELOPE[POOL.AIR] = dict(AIRPUMP)
-	BOARD = Dashboard(POOL, roles=POOL.roles())
-	DECK = PumpDeck(POOL, POOL, POOL.numbers(), routes=POOL.routes(), roles=POOL.roles(),
+	POOL = PumpPool(BOARDS, air=tuple(air), skip=skip, beep_ms=BEEP_MS, statedir=STATEDIR)
+	BANDS = POOL.bands()
+	ENVELOPE = {}
+	for n in POOL.numbers():
+		spec = dict(AIRPUMP if n == POOL.AIR else PERFUSION)
+		spec["slow_min"], spec["slow_max"] = BANDS[n]["band"]
+		ENVELOPE[n] = spec
+	BOARD = Dashboard(POOL, roles=POOL.roles(), simulated=SIMULATED)
+	BOARD.load_calibration()
+	DECK = PumpDeck(POOL, POOL, POOL.numbers(), roles=POOL.roles(),
 					board=BOARD, on_command=_record, on_marker=mark,
-					tags=POOL.tags() if len(BOARDS) > 1 else None)
+					tags=POOL.tags() if len(BOARDS) > 1 else None, flow=_flow)
 	if exp is not None:
 		exp.attribs["pump_map"] = POOL.pump_map()
 		exp.attribs["skip"] = dict((k, list(v)) for k, v in (skip or {}).items())
 		exp.attribs["air"] = list(air)
+		exp.attribs["bands"] = _bands_record()
 	return POOL
 
 
-def connect():
-	"""Find the pump boards, set direction, push the envelope, preflight."""
+def _bands_record():
+	out = dict((str(n), {"band": list(v["band"]), "calibrated": v["calibrated"]})
+			   for n, v in BANDS.items() if n != "flow")
+	out["flow_ml_min"] = list(BANDS["flow"]) if BANDS.get("flow") else None
+	return out
+
+
+def connect(boards=None):
+	"""Find the pump boards, push bands and envelope, preflight.
+
+	boards: PumpBoards to use instead of scanning the scope (the simulation)."""
 	global scope, BOARDS
 	scope = ScopeAssembly.current
-	if scope is None:
+	if boards is None and scope is None:
 		emit("[red]No scope loaded.[/]")
 		return None
 	for b in BOARDS:
 		b.link.stop()
-	BOARDS = _find_boards()
+	BOARDS = list(boards) if boards is not None else _find_boards()
 	if not BOARDS:
 		emit("[red]No pump board found.[/] Mount the pump Pico(s) first.")
 		return None
 	for b in BOARDS:
 		b.link.start()
 	_build(SKIP, AIR)
+	POOL.describe_all()                       ## who each pump is, on its shelf
 	pump_map()
-	set_direction()
+	if REVERSE is not None:
+		set_direction()
 	push_envelope()
 	preflight()
 	return POOL
 
 
 def push_envelope(numbers=None):
-	nums = numbers or [t for t, _ in columns(POOL.numbers(), POOL.routes())]
-	emit("[bold]Applying speed envelope[/bold]")
+	nums = numbers or POOL.numbers()
+	emit("[bold]Applying bands and envelope[/bold]")
 	env.push(ENVELOPE, POOL, POOL, numbers=nums, emit=emit)
 	env.verify(ENVELOPE, POOL.state(), numbers=nums, emit=emit)
 	if exp is not None:
@@ -241,7 +288,7 @@ def preflight(verbose=True):
 		emit("[red]Run connect() first.[/]")
 		return False
 	states = POOL.state()
-	nums = [t for t, _ in columns(POOL.numbers(), POOL.routes())]
+	nums = POOL.numbers()
 	ok = bool(states)
 	if env.diff(ENVELOPE, states, numbers=nums):
 		ok = False
@@ -251,32 +298,63 @@ def preflight(verbose=True):
 	if running:
 		emit("[yellow]Already running:[/] {} -- kept going across the reconnect, by "
 			 "design.".format(running))
+	uncal = [n for n in nums if n != POOL.AIR and not BANDS.get(n, {}).get("calibrated")]
+	if uncal:
+		emit("[dim]uncalibrated (safe range, speed only): {}[/dim]".format(uncal))
 	if verbose and ok:
 		emit("[green]Preflight clear.[/] select() or deck() when ready.")
 	return ok
 
 
 def pump_map():
-	"""Pool number -> board and local number."""
+	"""Pool number -> board, local number, name and head."""
 	table = Table(title="pump map ({})".format(POOL.summary()))
-	for col in ("pump", "board", "device", "local", "uid"):
+	cols = ("pump", "board", "local", "name", "head")
+	for col in cols + ("band",):
 		table.add_column(col)
 	for row in POOL.pump_map():
-		table.add_row(*[str(row[k]) for k in ("pump", "board", "device", "local", "uid")])
+		b = BANDS.get(row["pump"]) if isinstance(row["pump"], int) else None
+		band = "" if b is None else "{:.3f}-{:.3f}{}".format(
+			b["band"][0], b["band"][1], " cal" if b["calibrated"] else "")
+		table.add_row(*([str(row[k]) for k in cols] + [band]))
 	CONSOLE.print(table)
+	if BANDS.get("flow"):
+		emit("calibrated pumps: 0-100 % = {:.2f}-{:.2f} mL/min".format(*BANDS["flow"]))
 	for label, gone in POOL.skipped.items():
 		if gone:
 			emit("[yellow]{} skipped:[/] {}".format(label, gone))
 	return POOL.pump_map()
 
 
+def bands():
+	"""Each pump's band and whether it is calibrated."""
+	pump_map()
+	return dict(BANDS)
+
+
+def set_safe(n, low, high, apply_now=True):
+	"""set_safe(3, 0.05, 0.2) -- pump 3's safe range, on its shelf. The band
+	(calibrated or not) is recomputed and pushed to the board as its limits."""
+	where = POOL.locate(n)
+	if not where:
+		emit("[red]No pump {}[/]".format(n))
+		return None
+	for b, local in where:
+		POOL.set_safe(b, local, low, high)
+	_build(dict((k, v) for k, v in POOL.skipped.items() if v),
+		   [b.label for b in POOL.air])
+	if apply_now:
+		push_envelope()
+	return BANDS.get(n)
+
+
 def set_direction(reverse=None, quiet=False):
-	"""Apply REVERSE (or the dict given) on every board, and record it on the
-	pump shelves. set_reverse() only where a pump differs -- it stops the pump."""
+	"""Turn pumps round on the boards (they keep it). reverse: {rig or device:
+	"all" | [local numbers, "air"]}; None re-applies REVERSE."""
 	global REVERSE
 	if reverse is not None:
 		REVERSE = dict(reverse)
-	if POOL is None:
+	if POOL is None or REVERSE is None:
 		return None
 	got = POOL.set_direction(REVERSE)
 	rev = ["{} {}".format(b, t) for (b, t), r in sorted(got.items()) if r]
@@ -306,25 +384,55 @@ def air(*boards):
 	return [b.label for b in POOL.air]
 
 
+## ---------------------------------------------------------------- tests
+def _do_test(action, speed):
+	if action == "stop":
+		bad = POOL.stop_test()
+	else:
+		bad = POOL.test_all(speed, -1 if action == "rev" else +1)
+	if bad:
+		log.warning("test %s: no answer from %s", action, bad)
+	if exp is not None:
+		exp.log("pump_test", attribs={"action": action, "speed": speed,
+									  "no_answer": [list(x) if isinstance(x, tuple) else x
+													for x in bad]})
+
+
+def test(action="fwd", speed=0.2):
+	"""Every mounted pump (unselected and air ports too): "fwd", "rev" or "stop".
+	Queued on the worker; the pumps' saved state is not touched."""
+	if POOL is None:
+		emit("[red]Run connect() first.[/]")
+		return None
+	if action == "stop":
+		POOL.test_abort.set()                ## cut short a staggered start in flight
+	else:
+		POOL.test_abort.clear()
+	_WORK.put((_do_test, (action, speed)))
+	return action
+
+
 ## ---------------------------------------------------------------- the deck
 def select():
-	"""Choose pumps, air ports and direction on the screen, then open the deck.
-
-	Direction starts from REVERSE and replaces it for this session (recoveries
-	re-apply the new one); edit REVERSE above to change the default. A channel
+	"""Choose pumps, air ports and direction on the screen, test them, then
+	open the deck. Direction starts from what the boards have saved; a channel
 	whose direction changes is stopped first."""
 	if not BOARDS:
 		emit("[red]Run connect() first.[/]")
 		return None
-	start = load_selection(BOARDS) or (
+	start = load_selection(BOARDS, STATEDIR) or (
 		dict((k, v) for k, v in POOL.skipped.items() if v), [b.label for b in POOL.air])
-	got = select_pumps(selection_rows(BOARDS), skip=start[0], air=start[1],
-					   reverse=reverse_sets(BOARDS, REVERSE),
-					   preview=lambda s, a: preview(BOARDS, s, a), title="pumps")
+	start_rev = reverse_sets(BOARDS, REVERSE) if REVERSE is not None else board_reverse(BOARDS)
+	try:
+		got = select_pumps(selection_rows(BOARDS), skip=start[0], air=start[1],
+						   reverse=start_rev, test=test, test_speeds=TEST_SPEEDS,
+						   preview=lambda s, a: preview(BOARDS, s, a), title="pumps")
+	finally:
+		test("stop")                         ## whatever happened on the screen
 	if got is None:
 		emit("[dim]Selection left; nothing changed.[/dim]")
 		return None
-	save_selection(BOARDS, got["skip"], got["air"])
+	save_selection(BOARDS, got["skip"], got["air"], STATEDIR)
 	_build(got["skip"], got["air"])
 	set_direction(got["reverse"])
 	pump_map()
@@ -337,7 +445,7 @@ def deck():
 	if DECK is None:
 		emit("[red]Run connect() first.[/]")
 		return None
-	history = open_deck(DECK, title="pumps", banner="REAL PUMPS")
+	history = open_deck(DECK, title="pumps", banner="SIMULATED" if SIMULATED else "REAL PUMPS")
 	emit("[dim]{} commands sent, {} failed. Pumps are STILL RUNNING -- stop() or "
 		 "panic() to stop them.[/dim]".format(DECK.sent, DECK.failed))
 	emit(POOL.summary())
@@ -356,6 +464,36 @@ def _record(line):
 	speed = DECK.unit_speed(n) if verb == "SPEED" else None
 	exp.mstreams["keypress"](pump="air" if n == POOL.AIR else n, verb=verb, value=value,
 							 applied_speed=speed)
+
+
+## ---------------------------------------------------------------- deep clean
+def deep_clean(numbers=None, base=0.5, cycles=5):
+	"""Forward 6 s / coast / reverse 2 s at 3x base / coast, `cycles` times, on
+	pool pumps `numbers` (all selected if None). Runs on the worker;
+	stop_clean() ends it. Uses test runs, so each pump's mode resumes after."""
+	if POOL is None:
+		emit("[red]Run connect() first.[/]")
+		return None
+	nums = numbers or [n for n in POOL.numbers() if n != POOL.AIR]
+	_CLEAN_STOP.clear()
+
+	def run():
+		if exp is not None:
+			exp.log("deep_clean", attribs={"phase": "start", "pumps": list(nums),
+										   "base": base, "cycles": cycles})
+		done = _deep_clean(POOL, nums, base=base, cycles=cycles, stop=_CLEAN_STOP,
+						   emit=lambda m: log.info(m))
+		emit("[green]deep clean: {} of {} cycles[/]".format(done, cycles))
+		if exp is not None:
+			exp.log("deep_clean", attribs={"phase": "end", "cycles_done": done})
+			exp.__save__()
+	_WORK.put((run, ()))
+	return nums
+
+
+def stop_clean():
+	_CLEAN_STOP.set()
+	return True
 
 
 ## ---------------------------------------------------------------- markers
@@ -401,17 +539,17 @@ def media_aeration(start=True):
 def envelope():
 	"""What the host will push, beside what the boards currently report."""
 	states = POOL.state() if POOL is not None else {}
-	cols = columns(POOL.numbers(), POOL.routes()) if POOL else []
-	bad = env.diff(ENVELOPE, states, numbers=[t for t, _ in cols]) or {}
+	nums = POOL.numbers() if POOL else []
+	bad = env.diff(ENVELOPE, states, numbers=nums) or {}
 	table = Table(title="speed envelope -- host vs board")
-	for col in ("pump", "heads", "board", "fast", "band", "set", "duty", "kick", "check"):
+	for col in ("pump", "board", "fast", "band", "duty", "kick", "check"):
 		table.add_column(col)
-	for t, heads in cols:
+	for t in nums:
 		s = ENVELOPE.get(t, {})
-		table.add_row("AIR" if t == POOL.AIR else str(t), "+".join(map(str, heads)),
-					  POOL.tags().get(t, ""), str(s.get("fast_speed")),
-					  "{}-{}".format(s.get("slow_min"), s.get("slow_max")),
-					  str(s.get("slow_speed")),
+		table.add_row("AIR" if t == POOL.AIR else str(t), POOL.tags().get(t, ""),
+					  str(s.get("fast_speed")),
+					  "{}-{}".format(s.get("slow_min"), s.get("slow_max")) +
+					  (" cal" if BANDS.get(t, {}).get("calibrated") else ""),
 					  "continuous" if s.get("continuous") else str(s.get("pulse_duty")),
 					  str(s.get("kick")),
 					  "[red]MISMATCH[/]" if t in bad else "[green]ok[/]")
@@ -420,18 +558,13 @@ def envelope():
 
 
 def set_envelope(n, apply_now=True, **kwargs):
-	"""set_envelope(3, fast_speed=0.4) -- change and push. Aliases resolve."""
-	n = POOL.routes().get(n, n)
+	"""set_envelope(3, fast_speed=0.4) -- change and push. The band comes from
+	set_safe() / the calibration, not from here."""
 	try:
 		spec = env.update(ENVELOPE, n, **kwargs)
 	except ValueError as err:
 		emit("[red]{}[/]".format(err))
 		return None
-	shared = set(POOL.routes()) | set(POOL.routes().values())
-	if n in shared and float(spec.get("fast_speed", 0)) > PERFUSION["fast_speed"]:
-		emit("[yellow]pump{} drives two heads on one bridge[/] -- fast {} is above {}; "
-			 "watch for an overcurrent latch.".format(n, spec["fast_speed"],
-													 PERFUSION["fast_speed"]))
 	if apply_now and POOL is not None:
 		push_envelope([n])
 	return spec
@@ -460,8 +593,8 @@ def resume():
 
 
 def reset_board(which, wait_s=3.0):
-	"""reset_board("8ch") -- reboot one pump Pico; it restores its pumps from
-	pumpstate.txt, and direction is set again."""
+	"""reset_board("8ch") -- reboot one pump Pico; it restores its pumps --
+	modes, speed, direction, limits -- from pumpstate.txt."""
 	hit = [b for b in BOARDS if which in (b.label, b.device, b.rig)]
 	if len(hit) != 1:
 		emit("[red]Name one board:[/] {}".format([b.label for b in BOARDS]))
@@ -469,19 +602,17 @@ def reset_board(which, wait_s=3.0):
 	ok = hard_reset(hit[0].device, wait_s=wait_s)
 	if ok:
 		hit[0].link.resume()
-		set_direction()                 ## the reboot forgot it
 	return ok
 
 
 ## ---------------------------------------------------------------- status / stop
 def status():
-	"""One-shot table, one row per column."""
+	"""One-shot table, one row per pump."""
 	if POOL is None:
 		emit("[red]Not connected.[/]")
 		return None
 	states = POOL.state()
-	cols = [t for t, _ in columns(POOL.numbers(), POOL.routes())]
-	CONSOLE.print(BOARD.table(dict((n, states[n]) for n in cols if n in states)))
+	CONSOLE.print(BOARD.table(dict((n, states[n]) for n in POOL.numbers() if n in states)))
 	emit(POOL.summary())
 	return states
 
@@ -491,6 +622,7 @@ def stop():
 	if POOL is None:
 		emit("[red]Not connected.[/]")
 		return False
+	stop_clean()
 	ok = POOL.stop_all()
 	emit("[green]Pumps stopped.[/]" if ok else
 		 "[red]Could not stop every board[/] -- {}".format(POOL.summary()))
@@ -506,6 +638,7 @@ def stop():
 def panic():
 	"""Stop everything, now, bypassing the supervisors."""
 	emit("[bold red]PANIC[/bold red]")
+	stop_clean()
 	ok = True
 	for b in BOARDS:
 		try:
@@ -520,6 +653,7 @@ def panic():
 
 def shutdown():
 	"""Release the threads. Call before dropping the script."""
+	stop_clean()
 	if DECK is not None:
 		DECK.stop()
 	for b in BOARDS:
@@ -527,5 +661,6 @@ def shutdown():
 	return True
 
 
-emit("[bold]pump_deck_control[/bold] -- pooled pump boards, REAL. "
-	 "create_exp() -> connect() -> [select()] -> deck()")
+if not SIMULATED:
+	emit("[bold]pump_deck_control[/bold] -- pooled pump boards, REAL. "
+		 "create_exp() -> connect() -> [select()] -> deck()")

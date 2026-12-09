@@ -1,6 +1,6 @@
 """Drive the perfusion pumps from the RGB keypad. REAL PUMPS -- fluid moves.
 
-There is no simulation here. The rehearsal twin is scripts/toyexps/keypad_pump_test.py.
+There is no simulation here. The rehearsal twin is scripts/pumps/keypad_pump_test.py.
 
 	create_exp()     make the experiment record
 	connect()        bind the boards, push the envelope, preflight
