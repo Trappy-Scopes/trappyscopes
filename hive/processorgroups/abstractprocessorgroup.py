@@ -1,7 +1,7 @@
 from abc import abstractmethod
 import logging as log
 import os
-from ..physical import PhysicalObject
+from ..physical import PhysicalObject, shelf_exists
 import datetime
 
 class ProcessorGroup:
@@ -52,18 +52,37 @@ class ProcessorGroup:
 			self.obj = object_ ## Name of the object on the parent "device"
 			self.device = device
 			self.config = {}
-			self.params = None
+			self._params = None
+			## Set by ScopeAssembly while another device has a child of the
+			## same name: the shelf is keyed by the bare name, so the two would
+			## share one file. 9 Dec 2026, AI Generated (Claude).
+			self.shelf_blocked = False
 
 			log.debug(f"Created ProcessorGroup.Proxy: {self.obj}")
 
-			## Check if the object is made to persist - delete the database otherwise.
-			if os.path.exists(os.path.join(os.path.expanduser("~"), f"{self.obj}.db")):
-				self.params = PhysicalObject(self.obj, persistent=True)
+		## The shelf is attached on first use, not when the proxy is made:
+		## every attribute access (scope.pico.pumpset.state) builds a proxy,
+		## and the old check ran a stat for each one.
+		@property
+		def params(self):
+			if (self._params is None and not self.shelf_blocked
+					and shelf_exists(self.obj)):
+				self._params = PhysicalObject(self.obj, persistent=True)
+			return self._params
+
+		@params.setter
+		def params(self, value):
+			self._params = value
 
 		def make_persist(self):
+			if self.shelf_blocked:
+				log.error(f"{self.obj}: no shelf -- another device has a child of "
+						  f"the same name. Rename one board first.")
+				return None
 			self.params = PhysicalObject(self.obj, persistent=True)
 			self.params["created"] = datetime.datetime.now()
 			print(self.params)
+			return self.params
 
 		def close(self):
 			log.debug(f"Closed proxy object: {self.obj}")

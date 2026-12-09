@@ -20,6 +20,47 @@ from .actuator import Actuator
 from .detector import Detector
 from .exchange import CodeExchange
 
+## ---------------------------------------------------------------- device trees
+## 9 Dec 2026. Every device mounts its own subtree: a Pico's handshake brings
+## its objects (pumpset, buzzer, beacon, ...) as CHILDREN of the Pico, so two
+## Picos that both have a `pumpset` no longer overwrite each other.
+##
+##   scope.tree["pico_2ch"]              DeviceNode: a dict of child proxies
+##   scope.tree["pico_2ch"].device       the Pico itself
+##   scope.tree["pico_2ch"]["pumpset"]   that Pico's pumpset
+##
+## A child name is PROMOTED to scope.devices / scope.<name> only while exactly
+## one tree has it and no top-level device or scope attribute uses it. A clash
+## is logged once with its tree paths; scope.alias() mounts one by hand.
+## AI Generated (Claude).
+
+class DeviceNode(dict):
+	"""One mounted device and the children it brought, by name."""
+
+	def __init__(self, device, children=None):
+		super().__init__(children or {})
+		self.device = device
+
+	def __getattr__(self, name):
+		## node.pumpset as well as node["pumpset"]; dunder lookups stay normal
+		if name.startswith("__"):
+			raise AttributeError(name)
+		try:
+			return self[name]
+		except KeyError:
+			raise AttributeError(name)
+
+	def __repr__(self):
+		return f"<DeviceNode {self.device!r} :: {', '.join(self) or 'no children'}>"
+
+
+def _children_of(obj):
+	"""The `children` dict a device brought, read without triggering a
+	ProcessorGroup's __getattr__ (which would emit a remote proxy)."""
+	children = getattr(obj, "__dict__", {}).get("children")
+	return children if isinstance(children, dict) else None
+
+
 #from rpyc.core.service import SlaveService
 class ScopeAssembly():
 	"""
@@ -48,6 +89,9 @@ class ScopeAssembly():
 						"detectors" : self.detectors,
 						"devices": self.devices}
 		self.tree = {}
+		self._promoted = {}     ## child name -> device it was promoted from
+		self._aliases = {}      ## alias -> (device, child), see alias()
+		self._clashes = {}      ## child name -> devices that share it, logged once
 
 		self.main_pg = LinuxProcessorGroup("node")
 		self.add_device("node", self.main_pg)
@@ -69,14 +113,21 @@ class ScopeAssembly():
 		"""
 		Call the close function on all attached devices.
 		"""
-		for device in ScopeAssembly.current.devices:
-			if hasattr(ScopeAssembly.current.devices[device], "close"):
+		scope = ScopeAssembly.current
+		if scope is None:
+			return
+		seen = set()
+		for path, obj in scope.walk():
+			if id(obj) in seen:
+				continue
+			seen.add(id(obj))
+			if hasattr(obj, "close"):
 				try:
-					ScopeAssembly.current.devices[device].close()
-					log.info(f"Device closed by ScopeAssembly: {device}")
+					obj.close()
+					log.info(f"Device closed by ScopeAssembly: {path}")
 				except Exception as e:
 					print(e)
-					log.error(f"Device closure failed by ScopeAssembly: {device}")
+					log.error(f"Device closure failed by ScopeAssembly: {path}")
 		log.info(f"ScopeAssmebly {ScopeAssembly.current.name}` dissolved.")
 
 	def __del__(self):
@@ -161,10 +212,15 @@ class ScopeAssembly():
 		self.main_pg.shell(command)
 
 	def __getitem__(self, device):
+		"""scope["lit"], or a tree path for a clashing child: scope["pico_2ch/pumpset"]."""
 		if device in self.devices:
 			return self.devices[device]
-		else:
-			raise KeyError(device)
+		if isinstance(device, str) and "/" in device:
+			dev, child = device.split("/", 1)
+			node = self.tree.get(dev)
+			if isinstance(node, DeviceNode) and child in node:
+				return node[child]
+		raise KeyError(device)
 
 	def __contains__(self, device):
 		return device in self.devices
@@ -183,7 +239,11 @@ class ScopeAssembly():
 				"actuators" : list(self.actuators),
 				"detectors" : list(self.detectors),
 				"devices": {key: read_config(device) for key, device 
-							   in self.devices.items()}}
+							   in self.devices.items()},
+				## every board's children, clashing names included
+				"tree": {dev: {child: read_config(obj) for child, obj in node.items()}
+						 for dev, node in self.tree.items()
+						 if isinstance(node, DeviceNode)}}
 
 
 	#def __getattr__(self, device):
@@ -213,32 +273,130 @@ class ScopeAssembly():
 		
 		def add_dict_to_tree(tree, dictionary):
 			for key, value in dictionary.items():
-				if isinstance(value, dict):
+				if isinstance(value, DeviceNode):
+					subtree = tree.add(f"[bold]{key}[/bold]: {value.device}")
+					add_dict_to_tree(subtree, value)
+				elif isinstance(value, dict):
 					subtree = tree.add(f"[bold]{key}[/bold]")
 					add_dict_to_tree(subtree, value)
 				else:
 					type_ = [list_name for list_name, lst in self.all_rep.items() if key in lst]
-					tree.add(f"[yellow]{key}[default]: {value} :: [green] [[ {type_[0]} ]] [default]")
+					kind = type_[0] if type_ else "child"
+					tree.add(f"[yellow]{key}[default]: {value} :: [green] [[ {kind} ]] [default]")
 
 		## Start recursion
 		add_dict_to_tree(tree, self.tree)
 		from rich.align import Align
 		print(Align.center(Panel(tree, style="yellow", title="ScopeAssembly")))
 
+	## Names a mounted device may never take as scope.<name>.
+	CORE_ATTRS = {"name", "abs_name", "processors", "actuators", "detectors",
+				  "devices", "all_rep", "tree", "main_pg", "exchange",
+				  "abstractions", "current", "CORE_ATTRS"}
+
+	def _reserved(self, name):
+		return (name.startswith("_") or name in ScopeAssembly.CORE_ATTRS
+				or name in dir(ScopeAssembly))
+
 	def add_device(self, name, deviceobj, description=None):
 		"""
-		Add device to the tree Machine tree.
+		Mount a device at the top of the tree.
+
+		A device that brought children (a Pico after its handshake) becomes a
+		DeviceNode; its children are promoted to scope.<name> when unique. The
+		device itself is always scope.devices[name], and scope.<name> unless the
+		name is a scope attribute. Mounting the same name again replaces it.
 		"""
-		#type_ = self.device_type(deviceobj)
-		
-		self.tree[name] = deviceobj
-		#self.descs[name] = type_
+		children = _children_of(deviceobj)
+		if children is not None:
+			self.tree[name] = DeviceNode(deviceobj, children)
+			deviceobj.__dict__["scope_key"] = name     ## re-handshake finds its node
+		else:
+			self.tree[name] = deviceobj
 		self.devices[name] = deviceobj
-		setattr(self, name, deviceobj)
+		if self._reserved(name):
+			log.error(f"ScopeAssembly: `{name}` is a scope attribute -- mounted as "
+					  f"scope['{name}'] only, not scope.{name}.")
+		else:
+			setattr(self, name, deviceobj)
+		self._promote()
 		return self.devices[name]
-		#if type_ == None:
-		#	self.descs[name] = "Mystery device does magical things!"
-		#log.info(f"Added device to devicetree: {name} : {self.descs[name]}")
+
+	def walk(self):
+		"""(path, object) for every top-level device and every child."""
+		for dev, node in self.tree.items():
+			if isinstance(node, DeviceNode):
+				yield dev, node.device
+				for child, obj in node.items():
+					yield f"{dev}/{child}", obj
+			else:
+				yield dev, node
+
+	def _promote(self):
+		"""Recompute which child names are reachable as scope.<name>.
+
+		Order independent: run after every mount, so a later board that brings
+		a clashing name takes the earlier promotion back down.
+		"""
+		## take every previous promotion down
+		for child in list(self._promoted):
+			self.devices.pop(child, None)
+			self.__dict__.pop(child, None)
+		self._promoted = {}
+
+		owners = {}
+		for dev, node in self.tree.items():
+			if isinstance(node, DeviceNode):
+				for child in node:
+					owners.setdefault(child, []).append(dev)
+
+		for child, devs in owners.items():
+			blocked = len(devs) > 1
+			for dev in devs:
+				proxy = self.tree[dev][child]
+				if "shelf_blocked" in getattr(proxy, "__dict__", {}):
+					proxy.shelf_blocked = blocked
+			if child in self.tree or self._reserved(child):
+				self._log_clash(child, devs, "top-level device or scope attribute")
+				continue
+			if blocked:
+				self._log_clash(child, devs, "several devices")
+				continue
+			obj = self.tree[devs[0]][child]
+			self.devices[child] = obj
+			setattr(self, child, obj)
+			self._promoted[child] = devs[0]
+
+		for alias, (dev, child) in self._aliases.items():
+			node = self.tree.get(dev)
+			if isinstance(node, DeviceNode) and child in node:
+				self.devices[alias] = node[child]
+				setattr(self, alias, node[child])
+				self._promoted[alias] = dev
+
+	def _log_clash(self, child, devs, why):
+		key = (tuple(devs), why)
+		if self._clashes.get(child) == key:
+			return
+		self._clashes[child] = key
+		paths = ", ".join(f"scope.tree['{d}']['{child}']" for d in devs)
+		log.warning(f"ScopeAssembly: `{child}` not mounted as scope.{child} -- "
+					f"name used by {why}. Reach it as {paths}, or "
+					f"scope.alias('<new name>', '<device>', '{child}').")
+
+	def alias(self, alias, device, child):
+		"""Mount tree[device][child] as scope.<alias>, e.g. after a clash:
+
+		    scope.alias("pumpset_2ch", "pico_2ch", "pumpset")
+		"""
+		node = self.tree.get(device)
+		if not isinstance(node, DeviceNode) or child not in node:
+			raise KeyError(f"{device}/{child} is not in the tree")
+		if self._reserved(alias) or alias in self.tree:
+			raise ValueError(f"`{alias}` is taken by the scope or a device")
+		self._aliases[alias] = (device, child)
+		self._promote()
+		return node[child]
 
 
 

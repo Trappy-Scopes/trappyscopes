@@ -54,6 +54,7 @@ class MicropythonDevice(AbstractProcessorGroup):
 		self.connected = False
 		self.exec_main_ = exec_main
 		self.handshake_ = True
+		self.children = {}      ## filled by handshake(), mounted by add_device
 
 	def __getstate__(self):
 		return {}
@@ -262,14 +263,30 @@ class SerialMPDevice(MicropythonDevice, SerialDevice):
 			return True
 
 	def handshake(self):
+		"""Read the board's objects and keep them as this device's children.
+
+		They reach the scope when this device is mounted (add_device), as
+		scope.tree[<device>][<object>], and as scope.<object> when no other
+		device has the same name. A handshake re-run on a device that is
+		already mounted refreshes its subtree in place.
+		9 Dec 2026: no longer add_device()s each object into the flat
+		namespace, where same-named objects of two Picos overwrote each other.
+		AI Generated (Claude).
+		"""
 		from ..assembly import ScopeAssembly
 		scope = ScopeAssembly.current
 		try:
 			all_pico_devs = self.exec_cleanup("Handshake.obj_list(globals_=globals())")
+			children = {}
 			for device in all_pico_devs:
 				proxy_device = self.emit_proxy(device)
 				proxy_device.config = self.device_config(device)
-				scope.add_device(device, proxy_device, description="Micropython proxy peripheral.")
+				children[device] = proxy_device
+			self.children = children
+			key = self.__dict__.get("scope_key")
+			if scope is not None and key is not None and scope.devices.get(key) is self:
+				scope.add_device(key, self)
+			return list(children)
 		except Exception as e:
 			print(e)
 			log.error(f"{self.name} handshake failed!")
