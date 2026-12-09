@@ -20,7 +20,7 @@ Scripts are exec'd into the CLI globals, so two scripts loaded in succession
 share one namespace and the second silently wins every name they have in
 common. The order that works:
 
-    ts keypad_pump_control.py     # chambertests: perfusion run
+    ts keypad_pump_control.py     # scripts/pumps: perfusion run
     >>> stop()                    # closes THAT experiment, stops the pumps,
                                   #   cancels the keypad jobs
     ts pump1_flow_calibration.py  # loads; starts nothing
@@ -1369,6 +1369,6 @@ def cal_stop():
 print("Script initalization finished.")
 
 ## NOTE: deliberately no auto-run. This script is often loaded straight after
-## chambertests/keypad_pump_control.py, and silently constructing a second
+## pumps/keypad_pump_control.py, and silently constructing a second
 ## Experiment there would orphan the first one. Call cal_create_exp() yourself.
 print("[dim]Nothing started. Call cal_create_exp() when you are ready.[/dim]")
