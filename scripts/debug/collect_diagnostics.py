@@ -75,7 +75,7 @@ import subprocess
 import sys
 import tarfile
 
-VERSION = "1.0"
+VERSION = "1.1"   ## 1.1 (2026-12): Raspberry Pi OS configuration group + config file set
 
 ## Commands needing elevated privileges on some images (kernel.dmesg_restrict,
 ## journal ACLs). Tried unprivileged first; `sudo -n` only as a fallback, so an
@@ -188,6 +188,85 @@ GROUPS = [
 	("dmesg_oom",        "OOM killer",                 "dmesg -T 2>/dev/null | grep -iE 'out of memory|killed process|oom-kill' | tail -40", 40),
  ]),
 
+
+ ## AI Generated -- Claude (Anthropic), 2026-12. Everything that makes a fresh
+ ## Raspberry Pi OS install configurable, so the scopes can be compared and
+ ## converged: boot/firmware/EEPROM, packages and holds, memory and kernel
+ ## tuning, journald, NTP, storage/TRIM tuning, services, regulatory domain,
+ ## raspi-config state and the Python environment. Read-only throughout;
+ ## raspi-config and rpi-eeprom-* need root, so they go through `sudo -n`. The
+ ## matching config FILES are copied verbatim by copy_configs() (RPI_CONFIG_GLOBS).
+ ("rpi", "Raspberry Pi OS configuration (for fleet convergence)", [
+	("rpi_issue",        "Image the card was flashed from", "cat /etc/rpi-issue 2>&1", 10),
+	("bootloader",       "Bootloader (EEPROM) version", "vcgencmd bootloader_version", 8),
+	("bootloader_cfg",   "Bootloader config (running)", "vcgencmd bootloader_config", 30),
+	("eeprom_config",    "EEPROM config (rpi-eeprom-config)", "sudo -n rpi-eeprom-config 2>&1", 30),
+	("eeprom_update",    "EEPROM update status (check only)", "sudo -n rpi-eeprom-update 2>&1", 20),
+	("get_config",       "Firmware config in effect", "vcgencmd get_config int; vcgencmd get_config str", 80),
+	("get_mem",          "ARM/GPU memory split", "vcgencmd get_mem arm; vcgencmd get_mem gpu", 4),
+	("boot_partition",   "Boot partition contents", "ls -la --time-style=full-iso /boot/firmware/ 2>&1 | grep -v ' overlays$'", 60),
+	("overlays_runtime", "Runtime-applied overlays", "dtoverlay -l 2>&1", 10),
+	("raspi_config",     "raspi-config state",
+	 "for k in get_i2c get_spi get_serial_hw get_serial_cons get_onewire get_rgpio "
+	 "get_boot_cli get_autologin get_ssh get_vnc get_wifi_country get_hostname "
+	 "get_pi_type get_overscan_kms get_blanking get_fan get_leds; do "
+	 "printf '%s=%s\\n' \"$k\" \"$(sudo -n raspi-config nonint $k 2>&1 | head -1)\"; done", 25),
+	("pkg_firmware",     "Kernel/firmware/EEPROM packages",
+	 "dpkg-query -W -f='${db:Status-Abbrev} ${Package} ${Version}\\n' "
+	 "'linux-image*' 'linux-headers*' raspi-firmware rpi-eeprom raspberrypi-sys-mods "
+	 "libcamera0* libcamera-ipa rpicam-apps python3-picamera2 2>/dev/null | grep '^ii'", 30),
+	("apt_policy",       "apt candidates for the firmware packages",
+	 "apt-cache policy raspi-firmware rpi-eeprom linux-image-rpi-v8 2>&1", 40),
+	("apt_holds",        "Held packages", "apt-mark showhold", 15),
+	("dpkg_all",         "All installed packages", "dpkg-query -W -f='${Package}\\t${Version}\\t${Architecture}\\n'", 0),
+	("apt_timers",       "Automatic apt / unattended upgrades",
+	 "systemctl list-timers --all --no-pager 2>&1 | grep -iE 'apt|unattended|NEXT'; "
+	 "systemctl is-enabled unattended-upgrades 2>&1", 10),
+	("python_env",       "Python running trappyscopes",
+	 f"{shlex.quote(sys.executable)} -VV; echo {shlex.quote(sys.executable)}", 4),
+	("pip_freeze",       "pip freeze of that Python", f"{shlex.quote(sys.executable)} -m pip freeze 2>&1", 0),
+	("meminfo_full",     "/proc/meminfo", "cat /proc/meminfo", 0),
+	("swap",             "Swap and zram", "swapon --show 2>&1; zramctl 2>&1; systemctl is-active dphys-swapfile rpi-zram-writeback 2>&1", 12),
+	("vm_sysctl",        "Writeback and memory sysctls",
+	 "sysctl vm.dirty_ratio vm.dirty_background_ratio vm.dirty_bytes vm.dirty_background_bytes "
+	 "vm.dirty_expire_centisecs vm.dirty_writeback_centisecs vm.swappiness vm.min_free_kbytes "
+	 "vm.vfs_cache_pressure vm.overcommit_memory kernel.dmesg_restrict 2>&1", 15),
+	("sysctl_all",       "All sysctls", "sysctl -a 2>/dev/null", 0),
+	("lsmod",            "Loaded modules", "lsmod", 0),
+	("cpufreq",          "CPU governor and limits",
+	 "for f in scaling_governor scaling_min_freq scaling_max_freq; do "
+	 "printf '%s: ' $f; cat /sys/devices/system/cpu/cpu*/cpufreq/$f 2>/dev/null | sort | uniq -c | tr '\\n' ' '; echo; done", 5),
+	("block_queue",      "Block device tuning",
+	 "for q in /sys/block/*/queue; do d=$(basename $(dirname $q)); case $d in loop*|ram*|zram*) continue;; esac; "
+	 "echo \"$d sched=$(cat $q/scheduler) ra_kb=$(cat $q/read_ahead_kb) rot=$(cat $q/rotational) "
+	 "max_kb=$(cat $q/max_sectors_kb) discard_max=$(cat $q/discard_max_bytes) nr_req=$(cat $q/nr_requests)\"; done", 15),
+	("provisioning",     "SCSI provisioning_mode (TRIM)",
+	 "for f in /sys/block/sd*/device/scsi_disk/*/provisioning_mode; do [ -e \"$f\" ] && echo \"$f: $(cat $f)\"; done", 8),
+	("usb_storage",      "USB storage quirks and autosuspend",
+	 "echo quirks=$(cat /sys/module/usb_storage/parameters/quirks 2>/dev/null); "
+	 "echo usbcore.autosuspend=$(cat /sys/module/usbcore/parameters/autosuspend 2>/dev/null); "
+	 "lsusb 2>&1; lsusb -t 2>&1", 25),
+	("smartd",           "smartd service", "systemctl is-enabled smartd smartmontools 2>&1; systemctl is-active smartd 2>&1", 4),
+	("ntp_services",     "NTP services",
+	 "for u in chrony chronyd systemd-timesyncd ntp ntpsec; do printf '%s enabled=%s active=%s\\n' $u "
+	 "\"$(systemctl is-enabled $u 2>&1)\" \"$(systemctl is-active $u 2>&1)\"; done", 6),
+	("chrony",           "chrony sources and tracking",
+	 "chronyc -n tracking 2>&1; echo; chronyc -n sources -v 2>&1; echo; chronyc -n sourcestats 2>&1", 40),
+	("timesyncd",        "timesyncd status", "timedatectl timesync-status 2>&1; timedatectl show-timesync 2>&1", 20),
+	("journald",         "Journal storage",
+	 "ls -ld /var/log/journal /run/log/journal 2>&1; journalctl --disk-usage 2>&1; "
+	 "systemd-analyze cat-config systemd/journald.conf 2>/dev/null | grep -vE '^\\s*(#|$)'", 15),
+	("regdom",           "Wi-Fi regulatory domain", "iw reg get 2>&1 | head -12; rfkill list 2>&1", 25),
+	("hostnamectl",      "Host identity", "hostnamectl 2>&1", 15),
+	("locale",           "Locale, keyboard, timezone", "localectl 2>&1; cat /etc/timezone 2>&1", 10),
+	("units_enabled",    "Enabled unit files", "systemctl list-unit-files --state=enabled --no-pager 2>&1", 0),
+	("units_running",    "Running services", "systemctl list-units --type=service --state=running --no-pager --plain 2>&1", 0),
+	("timers",           "All timers", "systemctl list-timers --all --no-pager 2>&1", 30),
+	("units_custom",     "Custom units and overrides in /etc/systemd/system",
+	 "find /etc/systemd/system -maxdepth 2 \\( -type f -o -type l \\) -printf '%M %TY-%Tm-%Td %p %l\\n' 2>&1 | sort -k3", 60),
+	("crontabs",         "Crontabs", "crontab -l 2>&1; ls -la /etc/cron.d /etc/cron.daily 2>&1", 25),
+	("user_groups",      "User and groups", "id", 3),
+ ]),
  ("kernel", "Full kernel ring buffer and journal (not inlined)", [
 	("dmesg_full",       "Complete dmesg",             "dmesg -T", 0),
 	("journal_this",     "Journal, this boot",         "journalctl -b --no-pager", 0),
@@ -562,6 +641,45 @@ CONFIG_GLOBS = ["/etc/NetworkManager/system-connections/*",
 				"/etc/NetworkManager/conf.d/*"]
 
 
+## AI Generated -- Claude (Anthropic), 2026-12. Raspberry Pi OS configuration
+## files, copied verbatim for fleet comparison and convergence (see the "rpi"
+## group). Globs that match nothing are skipped; directories are skipped.
+RPI_CONFIG_GLOBS = [
+	## boot, firmware, EEPROM
+	"/boot/firmware/config.txt", "/boot/firmware/cmdline.txt", "/boot/firmware/*.txt",
+	"/boot/config.txt", "/boot/cmdline.txt",
+	"/etc/default/rpi-eeprom-update", "/etc/default/raspi-firmware",
+	"/etc/default/raspi-extra-cmdline", "/etc/rpi-issue", "/etc/initramfs-tools/initramfs.conf",
+	## filesystems and storage
+	"/etc/fstab", "/etc/udev/rules.d/*", "/etc/smartd.conf", "/etc/default/smartmontools",
+	## memory and kernel
+	"/etc/sysctl.conf", "/etc/sysctl.d/*", "/etc/modprobe.d/*", "/etc/modules",
+	"/etc/modules-load.d/*", "/etc/dphys-swapfile", "/etc/default/zramswap",
+	"/etc/rpi/swap.conf", "/etc/rpi/swap.conf.d/*", "/etc/systemd/zram-generator.conf",
+	"/etc/security/limits.conf", "/etc/security/limits.d/*", "/etc/default/cpufrequtils",
+	## time
+	"/etc/chrony/chrony.conf", "/etc/chrony/conf.d/*", "/etc/chrony/sources.d/*",
+	"/etc/systemd/timesyncd.conf", "/etc/systemd/timesyncd.conf.d/*", "/etc/timezone",
+	## journal and logs
+	"/etc/systemd/journald.conf", "/etc/systemd/journald.conf.d/*",
+	"/etc/logrotate.conf", "/etc/logrotate.d/*",
+	## systemd
+	"/etc/systemd/system.conf", "/etc/systemd/system.conf.d/*", "/etc/systemd/logind.conf",
+	"/etc/systemd/system/*.service", "/etc/systemd/system/*.timer",
+	"/etc/systemd/system/*.mount", "/etc/systemd/system/*.automount",
+	"/etc/systemd/system/*.d/*.conf",
+	## network identity (NM keyfiles are in CONFIG_GLOBS)
+	"/etc/hostname", "/etc/hosts", "/etc/NetworkManager/NetworkManager.conf",
+	"/etc/ssh/sshd_config", "/etc/ssh/sshd_config.d/*",
+	## packages
+	"/etc/apt/sources.list", "/etc/apt/sources.list.d/*", "/etc/apt/preferences",
+	"/etc/apt/preferences.d/*", "/etc/apt/apt.conf.d/*",
+	## scheduled jobs, privileges, misc
+	"/etc/crontab", "/etc/cron.d/*", "/etc/sudoers.d/*", "/etc/rc.local",
+	"/etc/environment", "/etc/default/keyboard", "/etc/default/locale",
+]
+
+
 def _config_scan(pattern):
 	"""First capture of `pattern` across the known config files, or None.
 
@@ -669,8 +787,10 @@ def copy_configs(root, redact=True):
 	os.makedirs(dest, exist_ok=True)
 	copied = []
 	paths = [os.path.expanduser(p) for p in CONFIG_PATHS + EXTRA_CONFIGS]
-	for pattern in CONFIG_GLOBS:
+	for pattern in CONFIG_GLOBS + RPI_CONFIG_GLOBS:
 		paths.extend(sorted(glob.glob(os.path.expanduser(pattern))))
+	seen = set()
+	paths = [p for p in paths if not (p in seen or seen.add(p))]
 	for path in paths:
 		if not os.path.isfile(path):
 			continue
