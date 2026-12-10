@@ -26,6 +26,23 @@ WANT_GPU_HASH=cd866525; WANT_GPU_DATE="Aug 20 2025"
 WANT_BOOT_DATE=2025-05-08; WANT_BOOT_HASH=69471177
 NAME=converge_m1
 
+# Fallback when apt no longer lists the version (its index only carries the newest): the exact .deb
+# from Raspberry Pi's own archive, checked against a sha256 recorded on 2026-12-10 after verifying the
+# contents (start4.elf VC_BUILD_ID_VERSION cd866525..., Aug 20 2025; rpi-eeprom default/ and latest/
+# both hold pieeprom-2025-05-08.bin).
+ARCHIVE=https://archive.raspberrypi.com/debian/pool/main/r
+FW_DEB=raspi-firmware_1.20250915-1~bookworm_all.deb
+FW_SHA=7345483cbc01094af63c69e2e9f0856601e5cbf4493eee4c7fe2d3ac8618dd82
+EE_DEB=rpi-eeprom_28.5-1~bookworm_all.deb
+EE_SHA=b911998a1728445dac7ce3cb89d905fe3e46e7875ee10ad36e1d89696b1bcda2
+fetch_deb() { # dir name sha -> prints path, or nothing
+  local dir="$1" name="$2" sha="$3" sub="${2%%_*}"
+  mkdir -p "$dir"
+  curl -fsSL -o "$dir/$name" "$ARCHIVE/$sub/$name" || return 0
+  echo "$sha  $dir/$name" | sha256sum -c --status && echo "$dir/$name"
+  return 0
+}
+
 MODE=plan; FORCE_BUSY=0
 for a in "$@"; do case "$a" in
   --apply) MODE=apply ;; --verify) MODE=verify ;; --force-busy) FORCE_BUSY=1 ;;
@@ -58,7 +75,7 @@ verify() {
 # ---- preflight ---------------------------------------------------------------------------------------------
 say "== preflight on $(hostname)"
 grep -q "Raspberry Pi 4" /proc/device-tree/model || die "not a Pi 4"
-for c in vcgencmd apt-get dpkg-deb; do command -v "$c" >/dev/null || die "$c missing"; done
+for c in vcgencmd apt-get dpkg-deb curl sha256sum; do command -v "$c" >/dev/null || die "$c missing"; done
 case "$(hostname)" in *[Mm]1|*[Mm]1[!0-9]*) ;; *) say "   WARNING: hostname $(hostname) does not look like M1" ;; esac
 if [ "$FORCE_BUSY" -eq 0 ] && pgrep -af "trappyscope|startup\.py|capture|rpicam|libcamera" >/dev/null 2>&1; then
   pgrep -af "trappyscope|startup\.py|capture|rpicam|libcamera" | head -5 >&2
@@ -74,7 +91,7 @@ WORK="$(mktemp -d)"; trap 'rm -rf "$WORK"' EXIT
 $SUDO apt-get update -qq
 
 # ---- find the raspi-firmware version that ships GPU firmware cd866525 --------------------------------------
-FW_PKG=""; FW_VER=""
+FW_PKG=""; FW_VER=""; FW_SPEC=""
 if [ "$(gpu_hash)" = "$WANT_GPU_HASH" ]; then say "   gpu firmware already $WANT_GPU_HASH"
 else
   FW_PKG="$(dpkg -S start4.elf 2>/dev/null | head -1 | cut -d: -f1)"; [ -n "$FW_PKG" ] || FW_PKG=raspi-firmware
@@ -87,9 +104,18 @@ else
     if [ -n "$elf" ] && grep -aq "$WANT_GPU_HASH" "$elf"; then FW_VER="$v"; say "   $v  MATCH"; break
     else say "   $v  no"; fi
   done
-  [ -n "$FW_VER" ] || die "no $FW_PKG version offered by apt carries GPU firmware $WANT_GPU_HASH; nothing changed"
+  if [ -n "$FW_VER" ]; then FW_SPEC="$FW_PKG=$FW_VER"
+  else
+    say "   not in apt's list; fetching $FW_DEB from archive.raspberrypi.com"
+    deb="$(fetch_deb "$WORK/fw_archive" "$FW_DEB" "$FW_SHA")"
+    [ -n "$deb" ] || die "could not fetch $FW_DEB or its sha256 did not match; nothing changed"
+    dpkg-deb -x "$deb" "$WORK/fw_archive/x"
+    elf="$(find "$WORK/fw_archive/x" -name start4.elf | head -1)"
+    [ -n "$elf" ] && grep -aq "$WANT_GPU_HASH" "$elf" || die "$FW_DEB does not carry $WANT_GPU_HASH; nothing changed"
+    FW_VER="$(dpkg-deb -f "$deb" Version)"; FW_SPEC="$deb"; say "   $FW_VER  MATCH (archive, sha256 ok)"
+  fi
   # refuse if installing it would change the kernel
-  sim="$(apt-get install -s --allow-downgrades "$FW_PKG=$FW_VER" 2>&1)"
+  sim="$(apt-get install -s --allow-downgrades "$FW_SPEC" 2>&1)"
   printf '%s\n' "$sim" | grep -E '^(Inst|Remv)' | sed 's/^/   apt would: /'
   if printf '%s\n' "$sim" | grep -E '^(Inst|Remv)' | grep -qE 'linux-(image|headers|kbuild)'; then
     die "installing $FW_PKG=$FW_VER would also change the kernel packages; stopping"; fi
@@ -100,7 +126,7 @@ fi
 # bootloaders stayed at 2022. If missing, install the rpi-eeprom version that ships the 2025-05-08 image
 # and mask rpi-eeprom-update.service, which would otherwise update the EEPROM to the package's newest
 # image at the next boot -- past 2025-05-08 and away from the fleet.
-IMG=""; EE_VER=""; NEED_EE=0
+IMG=""; EE_VER=""; EE_SPEC=""; NEED_EE=0
 command -v rpi-eeprom-update >/dev/null || NEED_EE=1
 if [ "$(boot_date)" = "$WANT_BOOT_DATE" ]; then say "   bootloader already $WANT_BOOT_DATE"
 else
@@ -113,13 +139,22 @@ else
       ( cd "$d" && apt-get download -qq "rpi-eeprom=$v" >/dev/null 2>&1 ) || { say "   $v  (download failed)"; continue; }
       dpkg-deb -x "$d"/*.deb "$d/x"
       f="$(find "$d/x" -path '*bootloader-2711*' -name "pieeprom-$WANT_BOOT_DATE.bin" | head -1)"
-      if [ -n "$f" ]; then IMG="$f"; EE_VER="$v"; say "   $v  MATCH"; break; else say "   $v  no"; fi
+      if [ -n "$f" ]; then IMG="$f"; EE_VER="$v"; EE_SPEC="rpi-eeprom=$v"; say "   $v  MATCH"; break; else say "   $v  no"; fi
     done
+    if [ -z "$IMG" ]; then
+      say "   not in apt's list; fetching $EE_DEB from archive.raspberrypi.com"
+      deb="$(fetch_deb "$WORK/ee_archive" "$EE_DEB" "$EE_SHA")"
+      [ -n "$deb" ] || die "could not fetch $EE_DEB or its sha256 did not match; nothing changed"
+      dpkg-deb -x "$deb" "$WORK/ee_archive/x"
+      IMG="$(find "$WORK/ee_archive/x" -path '*bootloader-2711*' -name "pieeprom-$WANT_BOOT_DATE.bin" | head -1)"
+      EE_VER="$(dpkg-deb -f "$deb" Version)"; EE_SPEC="$deb"
+      [ -n "$IMG" ] && say "   $EE_VER  MATCH (archive, sha256 ok)"
+    fi
   fi
   [ -n "$IMG" ] || die "pieeprom-$WANT_BOOT_DATE.bin not found locally or in any rpi-eeprom apt offers; nothing changed"
   say "   image: $IMG"
   if [ "$NEED_EE" -eq 1 ]; then
-    sim="$(apt-get install -s "rpi-eeprom=$EE_VER" 2>&1)"
+    sim="$(apt-get install -s "$EE_SPEC" 2>&1)"
     printf '%s\n' "$sim" | grep -E '^(Inst|Remv)' | sed 's/^/   apt would: /'
     if printf '%s\n' "$sim" | grep -E '^(Inst|Remv)' | grep -qE 'linux-(image|headers|kbuild)|raspi-firmware'; then
       die "installing rpi-eeprom=$EE_VER would also change kernel/firmware packages; stopping"; fi
@@ -131,8 +166,8 @@ if [ -z "$FW_VER" ] && [ -z "$IMG" ]; then say "nothing to do"; verify; exit $?;
 if [ "$MODE" = plan ]; then
   say; say "== dry run: nothing changed. With --apply this would:"
   say "   1. back up versions, EEPROM config, config.txt, cmdline.txt, dpkg -l to /var/backups/$NAME/<time>"
-  [ -n "$FW_VER" ] && say "   2. apt-get install --allow-downgrades $FW_PKG=$FW_VER   (GPU firmware $WANT_GPU_HASH)"
-  [ "$NEED_EE" -eq 1 ] && say "   2b. apt-get install rpi-eeprom=$EE_VER, then systemctl mask rpi-eeprom-update.service (no automatic EEPROM updates)"
+  [ -n "$FW_VER" ] && say "   2. apt-get install --allow-downgrades $FW_SPEC   (GPU firmware $WANT_GPU_HASH)"
+  [ "$NEED_EE" -eq 1 ] && say "   2b. apt-get install $EE_SPEC, then systemctl mask rpi-eeprom-update.service (no automatic EEPROM updates)"
   [ -n "$IMG" ]    && say "   3. rpi-eeprom-update -d -f pieeprom-$WANT_BOOT_DATE.bin   (written at the next reboot; keeps the board's EEPROM config)"
   exit 0
 fi
@@ -146,16 +181,18 @@ $SUDO cp -a /boot/firmware/config.txt /boot/firmware/cmdline.txt "$BK/"
 dpkg -l | $SUDO tee "$BK/dpkg_list.txt" >/dev/null
 
 if [ -n "$FW_VER" ]; then
-  say "== install $FW_PKG=$FW_VER"
-  $SUDO DEBIAN_FRONTEND=noninteractive apt-get install -y --allow-downgrades "$FW_PKG=$FW_VER"
+  case "$FW_SPEC" in /*) $SUDO cp "$FW_SPEC" "$BK/"; FW_SPEC="$BK/$(basename "$FW_SPEC")" ;; esac
+  say "== install $FW_SPEC"
+  $SUDO DEBIAN_FRONTEND=noninteractive apt-get install -y --allow-downgrades "$FW_SPEC"
 fi
 if [ -n "$IMG" ]; then
   $SUDO cp "$IMG" "$BK/"
   if [ "$NEED_EE" -eq 1 ]; then
-    say "== install rpi-eeprom=$EE_VER (automatic EEPROM updates masked)"
+    case "$EE_SPEC" in /*) $SUDO cp "$EE_SPEC" "$BK/"; EE_SPEC="$BK/$(basename "$EE_SPEC")" ;; esac
+    say "== install $EE_SPEC (automatic EEPROM updates masked)"
     # mask first, so the package's own postinst/boot service cannot move the EEPROM on its own
     $SUDO systemctl mask rpi-eeprom-update.service >/dev/null 2>&1 || true
-    $SUDO DEBIAN_FRONTEND=noninteractive apt-get install -y "rpi-eeprom=$EE_VER"
+    $SUDO DEBIAN_FRONTEND=noninteractive apt-get install -y "$EE_SPEC"
     $SUDO systemctl mask rpi-eeprom-update.service
   fi
   say "== stage bootloader $WANT_BOOT_DATE"
