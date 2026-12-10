@@ -676,7 +676,7 @@ def make_view(ctl, title="pumps", banner=""):
 						 else "{:.3f}".format(c.unit_speed(t)))
 				if c.state(t).get("continuous"):
 					return "{}\ncont".format(first)
-				return "{}\n{}% #{}".format(first, c.percent(t), c.pulses(t))
+				return "{}\n{}%".format(first, c.percent(t))   ## the count is on clr
 
 			def colour():
 				lit = c.is_pulse(t) and (c.state(t).get("continuous") or _blink_on())
@@ -691,7 +691,7 @@ def make_view(ctl, title="pumps", banner=""):
 								lambda: None)
 				pad.window.height = Dimension(min=1, preferred=2, max=2)
 				return pad
-			pad = self._pad("clr P{}".format(t), lambda: "clr #",
+			pad = self._pad("clr P{}".format(t), lambda: "#{}\nclr".format(c.pulses(t)),
 							lambda: _paint((60, 60, 90), bold=False),
 							lambda: c.clear_pulses(t))
 			## 2 lines: finger-sized (10 Dec 2026); shrinks to 1 on a short screen
@@ -797,7 +797,7 @@ def select_pumps(rows, skip=None, air=(), preview=None, title="pumps", reverse=N
 	 pump      1    2    3 ...  8  air       1    2  air
 	 use      ON   ON   ON ... ON   ON      ON   ON  off     tap: in / out
 	 dir      fwd  fwd  REV ...fwd           fwd  fwd        tap: saved direction
-	 test      ·    ▶    ·  ...  ·    ·       ·    ·    ·    tap: · > fwd > rev > ·
+	 test      ·   fwd   ·  ...  ·    ·       ·    ·    ·    tap: · > fwd > rev > ·
 	 speed [0.1] [0.2] [0.5] [1.0]   [■ STOP TESTS]   [START DECK ▶] [Exit]
 
 	    rows    [{"label": "8ch", "cols": [(1, "1"), ...], "air": True}]
@@ -827,7 +827,6 @@ def select_pumps(rows, skip=None, air=(), preview=None, title="pumps", reverse=N
 	speed = {"i": 1 if len(test_speeds) > 1 else 0}
 	one = {}                                   ## (label, target) -> "fwd" | "rev"
 	CYCLE = {None: "fwd", "fwd": "rev", "rev": None}
-	MARK = {"fwd": "▶", "rev": "◀"}
 	H = 3                                      ## pad height: finger-sized, fits 24 rows
 
 	class Cell(Pad):
@@ -987,7 +986,7 @@ def select_pumps(rows, skip=None, air=(), preview=None, title="pumps", reverse=N
 			if test_one is not None:
 				targets = [t for t, _ in cols] + (["air"] if has_air else [])
 				tests = [self._pad("{} test {}".format(lab, t),
-								   lambda t=t, lab=lab: MARK.get(one.get((lab, t)), "·"),
+								   lambda t=t, lab=lab: one.get((lab, t)) or "·",
 								   lambda t=t, lab=lab: _paint(
 									   GREEN if one.get((lab, t)) == "fwd" else
 									   DOWN_COL if one.get((lab, t)) == "rev" else (50, 50, 50),

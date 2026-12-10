@@ -157,3 +157,47 @@ def add(shelf, rec, keep=50):
 	history.append(rec)
 	shelf["calibration"] = history[-keep:]
 	return rec
+
+
+## ---------------------------------------------------------------- text plot
+def text_plot(points_, line=None, width=24, height=8, x_range=None):
+	"""Lines of a small character plot: the points as o, the fit as a row of
+	dots, flow (mL/min) up, speed across. For the calibration review on the
+	touch deck and at the prompt. AI Generated (Claude), 2026-12-10."""
+	pts = [(float(x), float(y)) for x, y in points_ if x is not None and y is not None]
+	if not pts:
+		return ["(no points)"]
+	xs = [x for x, _ in pts]
+	x0, x1 = x_range if x_range else (min(xs), max(xs))
+	if x1 <= x0:
+		x0, x1 = x0 - 0.01, x1 + 0.01
+	ys = [y for _, y in pts] + ([flow(line, x0), flow(line, x1)] if line else [])
+	y0, y1 = min(0.0, min(ys)), max(ys)
+	if y1 <= y0:
+		y1 = y0 + 1.0
+	pw = max(4, width - 6)                     ## 6 columns of y labels
+	grid = [[" "] * pw for _ in range(height)]
+
+	def col(x):
+		return int(round((x - x0) / (x1 - x0) * (pw - 1)))
+
+	def row(y):
+		return height - 1 - int(round((y - y0) / (y1 - y0) * (height - 1)))
+
+	if line:
+		for c in range(pw):
+			r = row(flow(line, x0 + (x1 - x0) * c / max(1, pw - 1)))
+			if 0 <= r < height:
+				grid[r][c] = "·"
+	for x, y in pts:
+		r, c = row(y), col(x)
+		if 0 <= r < height and 0 <= c < pw:
+			grid[r][c] = "o"
+	out = []
+	for i, cells in enumerate(grid):
+		label = "{:.3g}".format(y1) if i == 0 else "{:.3g}".format(y0) if i == height - 1 else ""
+		out.append("{:>5}|{}".format(label, "".join(cells)))
+	out.append("     +" + "-" * pw)
+	left, right = "{:.3f}".format(x0).lstrip("0"), "{:.3f}".format(x1).lstrip("0")
+	out.append("      " + left + " " * max(1, pw - len(left) - len(right)) + right)
+	return out

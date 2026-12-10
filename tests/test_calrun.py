@@ -90,12 +90,13 @@ class Engine(unittest.TestCase):
 
 	def test_full_calibration(self):
 		r = self.run
-		r.set_slot(0, 1); r.set_slot(1, 9)            ## 8ch pump 1 and 2ch pump 1
+		r.toggle_pump(9); r.toggle_pump(1)           ## 2ch pump 1 and 8ch pump 1
+		self.assertEqual(r.pumps(), [1, 9])          ## number order, not tap order
 		r.prime()
 		time.sleep(0.1)
 		self.assertEqual(self.pump(1).mode(), "test")
 		with self.assertRaises(RuntimeError):
-			r.set_slot(2, 3)                          ## locked once primed
+			r.toggle_pump(3)                          ## locked once primed
 		r.prime()                                     ## toggles off
 		wait(r)
 		self.assertEqual(self.pump(1).mode(), "idle")
@@ -106,7 +107,8 @@ class Engine(unittest.TestCase):
 			self.assertEqual(r.done, k + 1)
 			self.assertEqual(r.missing(), [])        ## sim fills the volumes
 		self.assertEqual(self.pump(9).mode(), "idle")
-		fits = r.save()
+		self.assertTrue(r.reviewing())
+		fits = r.accept()
 		self.assertEqual(sorted(fits), [1, 9])
 		self.assertEqual(r.phase, "saved")
 		self.assertEqual(self.stored, [1])
@@ -118,8 +120,36 @@ class Engine(unittest.TestCase):
 		self.assertAlmostEqual(p1[1]["ml"], p1[1]["reading_ml"] - p1[0]["reading_ml"])
 		self.assertTrue(p1[0]["reading_ml"] < p1[1]["reading_ml"] < p1[2]["reading_ml"])
 		self.assertEqual(exp.attribs["bands"], {"ok": 1})
+		self.assertTrue(exp.attribs["accepted"])
+		with self.assertRaises(RuntimeError):
+			r.set_ml(1, 0, 9.0)                      ## closed after accepting
 		b, l = self.pool.locate(1)[0]
 		self.assertIsNotNone(cal.latest(self.pool.shelf(b, l), b.head(l)))
+
+	def test_reject_stores_nothing(self):
+		r = self.run
+		r.toggle_pump(2)
+		for _ in range(3):
+			r.run_next(); wait(r)
+		self.assertTrue(r.reviewing())
+		r.reject("bad tubing")
+		self.assertEqual(r.phase, "rejected")
+		self.assertFalse(self.exps[0].attribs["accepted"])
+		self.assertTrue(self.exps[0].closed)
+		self.assertEqual(self.stored, [])
+		b, l = self.pool.locate(2)[0]
+		self.assertIsNone(cal.latest(self.pool.shelf(b, l), b.head(l)))
+		r.reset()
+		self.assertEqual((r.phase, r.pumps()), ("setup", [2]))   ## pumps kept for a retry
+
+	def test_max_pumps(self):
+		r = self.run
+		for n in (1, 2, 3, 4):
+			r.toggle_pump(n)
+		with self.assertRaises(ValueError):
+			r.toggle_pump(5)
+		r.toggle_pump(2)
+		self.assertEqual(r.pumps(), [1, 3, 4])
 
 	def test_stop_discards_run(self):
 		r = self.run
@@ -146,7 +176,7 @@ class Engine(unittest.TestCase):
 		with self.assertRaises(RuntimeError):
 			r.set_run_s(60)                          ## fixed after run 1
 		with self.assertRaises(RuntimeError):
-			r.save()                                 ## one run is no fit
+			r.accept()                               ## one run is no fit
 		r.run_next(); wait(r)
 		with self.assertRaises(ValueError):
 			r.set_ml(2, 1, 0.5)                      ## readings add up: not below run 1
@@ -166,39 +196,45 @@ class Engine(unittest.TestCase):
 class Screen(unittest.TestCase):
 	"""The deck draws at 80x24 and drives the engine from pads and keys."""
 
-	def test_deck_at_80x24(self):
+	def _screen(self, run, keys, snap_at=None):
 		from prompt_toolkit.application import create_app_session
 		from prompt_toolkit.input import create_pipe_input
 		from prompt_toolkit.output.vt100 import Vt100_Output
 		from prompt_toolkit.data_structures import Size
 		from actuators.pumps.caldeck import make_cal_view
+		out = io.StringIO()
+		with create_pipe_input() as inp, create_app_session(
+				input=inp, output=Vt100_Output(out, lambda: Size(rows=24, columns=80),
+											   term="xterm")):
+			view = make_cal_view(run)
+			inp.send_text(keys + "q")
+			view.run()
+		return view, out.getvalue()
+
+	def test_sequential_readings_then_review(self):
 		d = tempfile.mkdtemp()
 		bs, pool = make_pool(d)
-		run = CalibrationRun(pool, run_s=0.3, stagger_s=0.0, sim=False,
+		run = CalibrationRun(pool, run_s=0.2, stagger_s=0.0, sim=False,
 							 emit=lambda *a, **k: None)
-		run.set_slot(0, 1); run.set_slot(1, 2)
-		run.run_next(); wait(run)
-		out = io.StringIO()
 		try:
-			with create_pipe_input() as inp, create_app_session(
-					input=inp, output=Vt100_Output(out, lambda: Size(rows=24, columns=80),
-												   term="xterm")):
-				view = make_cal_view(run)
-				inp.send_text("3.5")                 ## types into the first empty cell
-				inp.send_text("\r")                  ## Enter stores it
-				inp.send_text("2")
-				inp.send_text("q")
-				view.run()
+			run.toggle_pump(2); run.toggle_pump(1)
+			run.run_next(); wait(run)
+			## no tapping: the readings are asked for in turn, P1 then P2
+			view, txt = self._screen(run, "0.5\r0.4\r")
+			self.assertEqual((run.volume(1, 0), run.volume(2, 0)), (0.5, 0.4))
+			for word in ("Collected volume (mL)", "PRIME", "RUN 2/3", "pump1_8ch"):
+				self.assertIn(word, txt)
+			self.assertNotIn("fit", txt.lower().replace("fitted", ""))
+			for k, (a, b) in ((1, (1.5, 1.4)), (2, (3.0, 2.9))):
+				run.run_next(); wait(run)
+				run.set_ml(1, k, a); run.set_ml(2, k, b)
+			self.assertTrue(run.reviewing())
+			view, txt = self._screen(run, "")
+			for word in ("Review", "ACCEPT", "REJECT", "slope"):
+				self.assertIn(word, txt)
 		finally:
 			run.close()
 			close_shelves()
-		txt = out.getvalue()
-		self.assertNotIn("too small", txt)
-		for word in ("PRIME", "RUN 2/3", "STOP", "SAVE", "RESET", "pump1_8ch", "OK"):
-			self.assertIn(word, txt)
-		self.assertEqual(run.volume(1, 0), 3.5)
-		self.assertEqual(view.edit, (2, 0))          ## moved on to the next empty cell
-		self.assertEqual(view.buf, "2")
 
 
 if __name__ == "__main__":

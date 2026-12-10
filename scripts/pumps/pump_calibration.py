@@ -15,7 +15,8 @@ the same % give the same mL/min on every pump.
 	4. after each run, each cylinder's READING -- cumulative: empty the
 	   cylinders once after priming, then do not empty them between runs;
 	   each run's volume is its reading minus the one before
-	5. SAVE: a line per pump (mL/min vs speed) is stored on the pump's shelf
+	5. REVIEW: each pump's three points and fitted line; ACCEPT or REJECT.
+	   ACCEPT: a line per pump (mL/min vs speed) is stored on the pump's shelf
 	   with the head it was taken with; the bands are recomputed and pushed --
 	   the deck's % now means mL/min, the same on every pump
 
@@ -27,7 +28,8 @@ the same % give the same mL/min on every pump.
 
 The deck and calibrate() share one CalibrationRun (CAL): leave the deck mid-way
 and cal_deck() carries on where it was. Each calibration is one experiment,
-made at the first PRIME or RUN and closed by SAVE or RESET.
+made at the first PRIME or RUN and closed by ACCEPT, REJECT or RESET; it
+records which.
 
 With PUMPS_SIMULATED = True before the exec it rehearses on simulated boards;
 each run's simulated volume is filled in for you.
@@ -43,6 +45,7 @@ from rich.console import Console
 from rich.table import Table
 
 from expframework.experiment import Experiment
+from actuators.pumps import calibration as cal
 from actuators.pumps.calrun import CalibrationRun
 from actuators.pumps.caldeck import open_cal_deck
 
@@ -191,9 +194,26 @@ def calibrate(numbers, run_s=None, note=""):
 		run.join()
 		_say("stopped -- the volumes so far stay in CAL; cal_deck() carries on", "error")
 		return None
-	fits = run.save()
+	show_fits(run)
+	if input("Accept and store these fits? [y/N] ").strip().lower() not in ("y", "yes"):
+		run.reject("rejected at the prompt")
+		return None
+	fits = run.accept()
 	pump_map()
 	return fits
+
+
+def show_fits(run=None):
+	"""Each pump's three points (mL/min vs speed) and its fitted line."""
+	run = run or CAL
+	for n in run.pumps():
+		rec = run.fit(n)
+		_CON.print("[bold]P{} {}[/bold]  {}".format(
+			n, run.name(n), "slope {:.2f} mL/min per unit speed, r² {:.3f}".format(
+				rec["fit"][0], rec["r2"] or 0) if rec and rec["fit"] else "no fit"))
+		for line in cal.text_plot(rec["points"] if rec else [], rec["fit"] if rec else None,
+								  width=50, height=8, x_range=run.safe(n)):
+			print("   " + line)
 
 
 def calibration_table():

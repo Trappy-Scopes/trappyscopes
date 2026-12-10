@@ -6,13 +6,15 @@ The procedure behind scripts/pumps/pump_calibration.py, without any screen,
 so the touch deck (caldeck.py) and the typed calibrate() share it:
 
 	run = CalibrationRun(POOL, make_exp=..., after_store=...)
-	run.set_slot(0, 3)            # pool pump 3 in the first slot
+	run.toggle_pump(3)            # pool pump 3 in (pumps stay in number order)
 	run.prime()                   # all selected at prime speed ...
 	run.prime()                   # ... until called again
 	run.run_next()                # run 1: RUN_S at the bottom of each safe range
 	run.set_ml(3, 0, 3.4)         # pump 3's cylinder reading after run 1
 	...                           # runs 2 and 3: middle, top
-	run.save()                    # fit, store on the shelves, push the bands
+	run.reviewing()               # True: every run done and read
+	run.accept()                  # fit, store on the shelves, push the bands
+	run.reject()                  # ... or store nothing
 
 Every action returns at once: the link calls, the staggered starts and the
 timed run happen on a worker thread. stop() ends whatever is going on; a run
@@ -21,8 +23,10 @@ cut short is discarded and can be run again.
 Volumes are CYLINDER READINGS, cumulative: empty the cylinders once after
 priming, then read them after each run without emptying. Run k moved
 reading[k] - reading[k-1] (run 1: reading[0]). 9 Dec 2026, at Yatharth's
-request -- that is how the volumes are read at the bench. One experiment per calibration:
-made on the first prime or run, closed by save() or reset().
+request -- that is how the volumes are read at the bench.
+
+One experiment per calibration: made on the first prime or run, closed by
+accept(), reject() or reset(); attribs["accepted"] says which.
 """
 
 import logging as log
@@ -53,7 +57,7 @@ class CalibrationRun:
 
 	## -- state ------------------------------------------------------------------
 	def reset(self, quiet=False):
-		"""Stop, forget the volumes and fits, unlock the slots."""
+		"""Stop, forget the readings and fits, unlock the pumps (kept chosen)."""
 		self.stop()
 		self.join()
 		self._close_exp()
@@ -91,12 +95,16 @@ class CalibrationRun:
 			left = self.seconds_left()
 			return "run {}/{} · {:.0f} s left".format(self.done + 1, self.runs, left or 0)
 		if self.phase == "saved":
-			return "saved -- RESET to calibrate again"
+			return "accepted and stored -- NEW to calibrate again"
+		if self.phase == "rejected":
+			return "rejected -- nothing stored; NEW to calibrate again"
+		if self.reviewing():
+			return "review the fits -- ACCEPT stores them, REJECT discards"
 		missing = self.missing()
 		if self.done and missing:
 			return "type run {} readings".format(missing[0][1] + 1)
 		if self.done >= self.runs:
-			return "all {} runs done -- SAVE".format(self.runs)
+			return "all {} runs done -- review".format(self.runs)
 		if not self.pumps():
 			return "pick up to {} pumps".format(self.max_pumps)
 		if self.done == 0:
@@ -110,7 +118,12 @@ class CalibrationRun:
 		return sorted(self.pool._map)
 
 	def pumps(self):
-		return [n for n in self.slots if n is not None]
+		return sorted(n for n in self.slots if n is not None)
+
+	def reviewing(self):
+		"""Every run done and every reading typed: time to accept or reject."""
+		return (self.done >= self.runs and not self.missing() and not self.busy()
+				and self.phase not in ("saved", "rejected"))
 
 	def set_slot(self, i, n):
 		if self.locked():
@@ -120,6 +133,23 @@ class CalibrationRun:
 		if n is not None and n in self.slots and self.slots[i] != n:
 			raise ValueError("pump {} is already in slot {}".format(n, self.slots.index(n) + 1))
 		self.slots[i] = n
+
+	def toggle_pump(self, n):
+		"""Pump n in or out of the calibration; the pumps stay in number order."""
+		if self.locked():
+			raise RuntimeError("pumps are fixed during a calibration -- REJECT/RESET first")
+		pumps = self.pumps()
+		if n in pumps:
+			pumps.remove(n)
+		else:
+			if n not in self.choices():
+				raise ValueError("pump {} is not a perfusion pump in the pool".format(n))
+			if len(pumps) >= self.max_pumps:
+				raise ValueError("at most {} pumps at a time".format(self.max_pumps))
+			pumps.append(n)
+		pumps.sort()
+		self.slots = pumps + [None] * (self.max_pumps - len(pumps))
+		return n in self.slots
 
 	def cycle_slot(self, i):
 		"""Next free pump in slot i; after the last one the slot is emptied."""
@@ -176,6 +206,8 @@ class CalibrationRun:
 				if self.volume(n, k) is None]
 
 	def set_ml(self, n, k, ml):
+		if self.phase in ("saved", "rejected"):
+			raise RuntimeError("this calibration is closed -- NEW to start another")
 		if n not in self.pumps():
 			raise ValueError("pump {} is not being calibrated".format(n))
 		if not 0 <= k < self.done:
@@ -195,8 +227,6 @@ class CalibrationRun:
 				raise ValueError("P{} run {}: {:g} mL is above the next run's reading "
 								 "{:g}".format(n, k + 1, ml, after[0]))
 		row[k] = ml
-		if self.phase == "saved":
-			self.phase = "idle"           ## changed after saving: save again
 		return ml
 
 	def fit(self, n):
@@ -219,7 +249,7 @@ class CalibrationRun:
 		"""Start the next timed run; it stops by itself and beeps."""
 		self._ready("run")
 		if self.done >= self.runs:
-			raise RuntimeError("all {} runs are done -- SAVE or RESET".format(self.runs))
+			raise RuntimeError("all {} runs are done -- ACCEPT or REJECT".format(self.runs))
 		if self.missing():
 			n, k = self.missing()[0]
 			raise RuntimeError("type run {} volume for P{} first".format(k + 1, n))
@@ -278,9 +308,26 @@ class CalibrationRun:
 					self.exp.attribs["bands"] = bands
 			except Exception as err:
 				self.emit("bands not pushed: {}".format(err), "error")
+		if self.exp is not None:
+			self.exp.attribs["accepted"] = True
 		self._close_exp()
 		self.phase = "saved"
 		return out
+
+	accept = save
+
+	def reject(self, why=""):
+		"""Discard this calibration: nothing stored, the record says rejected."""
+		if self.busy():
+			raise RuntimeError("wait for the run to finish (or STOP)")
+		self._log("rejected", {"why": why, "readings": dict(
+			(str(n), self.ml.get(n)) for n in self.pumps())})
+		if self.exp is not None:
+			self.exp.attribs["accepted"] = False
+			self.exp.attribs["readings"] = dict((str(n), self.ml.get(n)) for n in self.pumps())
+		self._close_exp()
+		self.phase = "rejected"
+		self.emit("calibration rejected -- nothing stored")
 
 	def close(self):
 		"""Stop the pumps and wait for the worker; volumes are kept."""
@@ -293,8 +340,8 @@ class CalibrationRun:
 			raise RuntimeError("busy -- STOP first")
 		if not self.pumps():
 			raise RuntimeError("pick at least one pump before {}".format(what))
-		if self.phase == "saved":
-			raise RuntimeError("saved -- RESET to calibrate again")
+		if self.phase in ("saved", "rejected"):
+			raise RuntimeError("this calibration is closed -- NEW to start another")
 
 	def _go(self, phase, body):
 		if not self.locked():
