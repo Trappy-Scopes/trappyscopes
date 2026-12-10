@@ -342,11 +342,8 @@ class Screen(unittest.TestCase):
 		from actuators.pumps.pumpdeck import select_pumps
 		bs, p = pool(rigs=("8ch", "4ch"))
 		with create_pipe_input() as inp, create_app_session(input=inp, output=DummyOutput()):
-			inp.send_text(" ")                 ## first pad: 8ch 1 -> excluded
-			for _ in range(2):
-				inp.send_text("\x1b[B")          ## down to the bottom row
-			for _ in range(3):
-				inp.send_text("\x1b[C")          ## right to START DECK
+			inp.send_text(" ")                 ## use line, first pad: 8ch 1 -> out
+			inp.send_text("\x1b[B")              ## bottom line: START DECK
 			inp.send_text(" ")
 			got = select_pumps(selection_rows(bs), air=["8ch"])
 		self.assertEqual(got, {"skip": {"8ch": [1]}, "air": ["8ch"]})
@@ -360,18 +357,13 @@ class Screen(unittest.TestCase):
 		start = reverse_sets(bs, {"8ch": [1, 2, 3, 5, 6, 7, 8, "air"]})
 		self.assertEqual(start, {"8ch": [1, 2, 3, 5, 6, 7, 8, 9], "4ch": []})
 		with create_pipe_input() as inp, create_app_session(input=inp, output=DummyOutput()):
-			inp.send_text("\x1b[B")              ## 8ch dir row
+			inp.send_text("\x1b[B")              ## dir line
 			for _ in range(3):
 				inp.send_text("\x1b[C")          ## 8ch 4
 			inp.send_text(" ")                   ## 4 -> REV
 			inp.send_text("\x1b[D")
 			inp.send_text(" ")                   ## 3 -> fwd
-			for _ in range(3):
-				inp.send_text("\x1b[B")          ## past 4ch and its dir row to the bottom
-			for _ in range(5):
-				inp.send_text("\x1b[D")          ## ALL ON
-			for _ in range(3):
-				inp.send_text("\x1b[C")          ## START DECK
+			inp.send_text("\x1b[B")              ## bottom line: START DECK
 			inp.send_text(" ")
 			got = select_pumps(selection_rows(bs), air=["8ch"], reverse=start)
 		self.assertEqual(got["reverse"], {"8ch": [1, 2, 4, 5, 6, 7, 8, 9], "4ch": []})
@@ -381,25 +373,30 @@ class Screen(unittest.TestCase):
 		self.assertEqual(sorted(n for n in inner.pumps if inner[n].direction() < 0),
 						 [1, 2, 4, 5, 6, 7, 8, 9])   ## the start spec had "air": 9 too
 
-	def test_selector_test_row_and_exit_stops(self):
-		"""2026-12-09: TEST row -- speed cycles, FWD / REV / STOP call test();
-		leaving stops a running test."""
+	def test_selector_single_tests_and_exit_stops(self):
+		"""2026-12-10: one test pad per pump cycles fwd -> rev -> off at the
+		chosen speed; a new speed re-runs what is running; leaving stops all."""
 		from prompt_toolkit.application import create_app_session
 		from prompt_toolkit.input import create_pipe_input
 		from prompt_toolkit.output import DummyOutput
 		from actuators.pumps.pumpdeck import select_pumps
 		bs, p = pool(rigs=("2ch",))
-		seen = []
+		ones, alls, beeps = [], [], []
 		with create_pipe_input() as inp, create_app_session(input=inp, output=DummyOutput()):
-			inp.send_text("\x1b[B")              ## test row: TEST SPEED
-			inp.send_text(" ")                   ## 0.2 -> 0.5
-			inp.send_text("\x1b[C")
-			inp.send_text(" ")                   ## FWD
-			inp.send_text("\x1b[C")
-			inp.send_text(" ")                   ## REV
+			inp.send_text(" ")                   ## ♪ 2ch
+			inp.send_text("\x1b[B\x1b[B")        ## use line, then test line: 2ch 1
+			inp.send_text(" ")                   ## fwd at 0.2
+			inp.send_text(" ")                   ## rev at 0.2
+			inp.send_text("\x1b[B")              ## bottom line: speed 0.1
+			inp.send_text("\x1b[C\x1b[C")        ## speed 0.5
+			inp.send_text(" ")                   ## running pump follows: rev 0.5
 			inp.send_text("q")
-			select_pumps(selection_rows(bs), test=lambda a, s: seen.append((a, s)))
-		self.assertEqual(seen, [("fwd", 0.5), ("rev", 0.5), ("stop", 0.0)])
+			select_pumps(selection_rows(bs), test=lambda a, s: alls.append((a, s)),
+						 test_one=lambda *a: ones.append(a), beep=beeps.append)
+		self.assertEqual(beeps, ["2ch"])
+		self.assertEqual(ones, [("2ch", 1, "fwd", 0.2), ("2ch", 1, "rev", 0.2),
+								("2ch", 1, "rev", 0.5)])
+		self.assertEqual(alls, [("stop", 0.0)])
 
 
 if __name__ == "__main__":

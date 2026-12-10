@@ -412,6 +412,44 @@ def test(action="fwd", speed=0.2):
 	return action
 
 
+def _board(label):
+	for b in BOARDS:
+		if b.label == label:
+			return b
+	raise KeyError("no board {!r}".format(label))
+
+
+def _do_test_one(label, local, action, speed):
+	b = _board(label)
+	if local == "air":
+		local = b.air
+	if action == "stop":
+		ok, _ = b.link.call("stop_test", b.pumpset.stop_test, local)
+	else:
+		ok, _ = b.link.call("run_test", b.pumpset.run_test, local, speed,
+							-1 if action == "rev" else 1)
+	if exp is not None:
+		exp.log("pump_test", attribs={"board": label, "pump": local, "action": action,
+									  "speed": speed, "ok": bool(ok)})
+
+
+def test_one(label, local, action="fwd", speed=0.2):
+	"""One pump, by board label and its number on that board ("air" for the
+	air port): "fwd", "rev" or "stop". Queued on the worker; the pump's saved state is not touched."""
+	_WORK.put((_do_test_one, (label, local, action, speed)))
+	return action
+
+
+def beep(label=None, ms=400):
+	"""One board's buzzer (by label), or every board's in turn, 1 s apart."""
+	def go():
+		for b in ([_board(label)] if label else BOARDS):
+			b.link.call("beep", b.pumpset.beep, int(ms))
+			if not label:
+				time.sleep(1.0)
+	_WORK.put((go, ()))
+
+
 ## ---------------------------------------------------------------- the deck
 def select():
 	"""Choose pumps, air ports and direction on the screen, test them, then
@@ -426,6 +464,7 @@ def select():
 	try:
 		got = select_pumps(selection_rows(BOARDS), skip=start[0], air=start[1],
 						   reverse=start_rev, test=test, test_speeds=TEST_SPEEDS,
+						   test_one=test_one, beep=beep,
 						   preview=lambda s, a: preview(BOARDS, s, a), title="pumps")
 	finally:
 		test("stop")                         ## whatever happened on the screen

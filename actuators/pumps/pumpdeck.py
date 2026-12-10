@@ -687,12 +687,15 @@ def make_view(ctl, title="pumps", banner=""):
 		def _clear(self, t):
 			c = self.ctl
 			if c.is_aeration(t):
-				return self._pad("clr P{}".format(t), lambda: "", lambda: _paint(DARK, bold=False),
-								 lambda: None)
+				pad = self._pad("clr P{}".format(t), lambda: "", lambda: _paint(DARK, bold=False),
+								lambda: None)
+				pad.window.height = Dimension(min=1, preferred=2, max=2)
+				return pad
 			pad = self._pad("clr P{}".format(t), lambda: "clr #",
 							lambda: _paint((60, 60, 90), bold=False),
 							lambda: c.clear_pulses(t))
-			pad.window.height = 1
+			## 2 lines: finger-sized (10 Dec 2026); shrinks to 1 on a short screen
+			pad.window.height = Dimension(min=1, preferred=2, max=2)
 			return pad
 
 		def _speed(self, t, up):
@@ -782,49 +785,61 @@ TEST_SPEEDS = (0.1, 0.2, 0.5, 1.0)
 
 
 def select_pumps(rows, skip=None, air=(), preview=None, title="pumps", reverse=None,
-				 test=None, test_speeds=TEST_SPEEDS):
-	"""The optional screen before the deck: which pumps and air ports are in.
+				 test=None, test_speeds=TEST_SPEEDS, test_one=None, beep=None):
+	"""The optional screen before the deck: which pumps and air ports are in,
+	their direction, and a wiring test.
 
-	AI Generated (Claude, Anthropic), 2026-12-02.
+	AI Generated (Claude, Anthropic), 2026-12-02; laid out again 2026-12-10:
+	boards side by side, one column per pump, one line per control, no big
+	all-pump buttons.
 
-	    rows    [{"label": "8ch", "cols": [(1, "1"), ..., (6, "5+6")], "air": True}]
-	    skip    {label: {local targets left out}}   -- the starting choice
-	    air     {labels whose air port has a head}  -- empty = mains
+	          ──────── ♪ 8ch ────────────────── ♪ 2ch ──
+	 pump      1    2    3 ...  8  air       1    2  air
+	 use      ON   ON   ON ... ON   ON      ON   ON  off     tap: in / out
+	 dir      fwd  fwd  REV ...fwd           fwd  fwd        tap: saved direction
+	 test      ·    ▶    ·  ...  ·    ·       ·    ·    ·    tap: · > fwd > rev > ·
+	 speed [0.1] [0.2] [0.5] [1.0]   [■ STOP TESTS]   [START DECK ▶] [Exit]
+
+	    rows    [{"label": "8ch", "cols": [(1, "1"), ...], "air": True}]
+	    skip    {label: {targets left out}}      -- the starting choice
+	    air     {labels whose air port has a head} -- none = mains air
 	    preview fn(skip, air) -> one line: what the deck will be numbered
-	    reverse {label: {local targets reversed}}  -- given, each board gets a
-	            second "dir" row of fwd / REV pads, and the result a "reverse"
-	            entry, {label: [targets]}, for PumpPool.set_direction()
-	            (2026-12-03)
-	test    fn(action, speed) with action "fwd" | "rev" | "stop". Given, a TEST
-	        row drives EVERY mounted pump -- excluded ones and air ports too --
-	        for a wiring check: a speed pad cycling test_speeds, FWD, REV and
-	        STOP. Called from the screen's thread, so it must only queue the
-	        work. Leaving the screen always calls test("stop", ...). (2026-12-09)
+	    reverse {label: {targets reversed}}: given, the "dir" line, and the
+	            result gets "reverse" {label: [targets]}
+	    test    fn(action, speed), action "fwd" | "rev" | "stop": every mounted
+	            pump. The screen only calls it with "stop" (STOP TESTS, and on
+	            leaving); test("fwd") stays for the prompt.
+	    test_one fn(label, target, action, speed): given, the "test" line, one
+	            pad per pump (target "air" for the air port).
+	    beep    fn(label): given, the board's name pad sounds its buzzer.
+	All callbacks run on the screen's thread, so they must only queue work.
 
 	Returns {"skip": {...}, "air": [...]} on START DECK, None on Exit / q.
-	One row per board, in mount order; a pad is a channel (a shared pair is one).
 	"""
 	(get_app, HSplit, VSplit, Window, WindowAlign, FormattedTextControl,
 	 Dimension, Deck, Pad) = _deck_classes()
 	skip = dict((k, set(v)) for k, v in (skip or {}).items())
 	air = set(air or ())
 	rev = None if reverse is None else dict((k, set(v)) for k, v in reverse.items())
-	width = max([len(r["cols"]) for r in rows] or [1])
-	CELL = lambda: Dimension(min=4, preferred=8, weight=1)
-	TALL = lambda: Dimension(min=1, preferred=2)
+	CELL = lambda: Dimension(min=3, preferred=6, weight=1)
+	LABEL_W = 6
 	done = {}
-	tst = {"i": 1 if len(test_speeds) > 1 else 0, "on": None}
+	speed = {"i": 1 if len(test_speeds) > 1 else 0}
+	one = {}                                   ## (label, target) -> "fwd" | "rev"
+	CYCLE = {None: "fwd", "fwd": "rev", "rev": None}
+	MARK = {"fwd": "▶", "rev": "◀"}
+	H = 3                                      ## pad height: finger-sized, fits 24 rows
 
-	class Toggle(Pad):
-		def __init__(self, deck, name, text, colour, tap, width=None):
+	class Cell(Pad):
+		def __init__(self, deck, name, text, colour, tap, height=H, width=None):
 			self._text_fn, self._colour_fn = text, colour
 			super().__init__(deck, name, tap=tap)
-			self.window.height = TALL()
+			self.window.height = height
 			self.window.width = width if width is not None else CELL()
 
 		def _text(self):
 			return _centred(str(self.deck.safe(self._text_fn, default="?")).split("\n"),
-							self.window, 2)
+							self.window, self.window.height or 1)
 
 		def _style(self):
 			if self.pressed:
@@ -846,57 +861,80 @@ def select_pumps(rows, skip=None, air=(), preview=None, title="pumps", reverse=N
 			self.deck.pointer = "up"
 			self.pressed = False
 
+	def text_cell(text, width=None, style="#d8d8d8"):
+		return Window(FormattedTextControl(text), width=width if width is not None else CELL(),
+					  height=1, align=WindowAlign.CENTER, style=style)
+
 	class Selector(Deck):
 		def __init__(self):
 			super().__init__(title=title, refresh=0.2, log_lines=1)
 
 		def _pad(self, *a, **kw):
-			return self._keep(Toggle(self, *a, **kw))
+			return self._keep(Cell(self, *a, **kw))
 
-		def _flip(self, label, t):
-			s = skip.setdefault(label, set())
+		## -- choices ---------------------------------------------------------
+		def _flip(self, lab, t):
+			s = skip.setdefault(lab, set())
 			s.symmetric_difference_update({t})
-			self.log("{} {} {}".format(label, t, "excluded" if t in s else "included"))
+			self.log("{} {} {}".format(lab, t, "out" if t in s else "in"))
 
-		def _flip_air(self, label):
-			air.symmetric_difference_update({label})
-			self.log("air {} {}".format(label, "on" if label in air else "off"))
+		def _flip_air(self, lab):
+			air.symmetric_difference_update({lab})
+			self.log("air {} {}".format(lab, "on" if lab in air else "off")
+					 + ("" if air else " -- mains air"))
 
-		def _flip_dir(self, label, t):
-			s = rev.setdefault(label, set())
+		def _flip_dir(self, lab, t):
+			s = rev.setdefault(lab, set())
 			s.symmetric_difference_update({t})
-			self.log("{} {} {}".format(label, t, "reverse" if t in s else "forward"))
+			self.log("{} {} {}".format(lab, t, "REV" if t in s else "fwd"))
 
-		def _test(self, action):
-			speed = test_speeds[tst["i"]]
-			tst["on"] = None if action == "stop" else action
-			self.log("test {} {}".format(action, "" if action == "stop" else speed))
-			self.deck_safe_test(action, speed)
-
-		def deck_safe_test(self, action, speed):
+		## -- tests -----------------------------------------------------------
+		def _run_one(self, lab, t, action):
 			try:
-				test(action, speed)
+				test_one(lab, t, action or "stop", test_speeds[speed["i"]])
 			except Exception as err:
-				self.log("test {} failed: {}".format(action, err))
+				self.log("test {} {} failed: {}".format(lab, t, err))
 
-		def _test_speed(self):
-			tst["i"] = (tst["i"] + 1) % len(test_speeds)
-			if tst["on"]:
-				self._test(tst["on"])           ## running: apply the new speed now
+		def _cycle_one(self, lab, t):
+			nxt = CYCLE[one.get((lab, t))]
+			if nxt is None:
+				one.pop((lab, t), None)
+			else:
+				one[(lab, t)] = nxt
+			self.log("test {} {} {}".format(lab, t, "{} {:g}".format(
+				nxt, test_speeds[speed["i"]]) if nxt else "stop"))
+			self._run_one(lab, t, nxt)
+
+		def _speed(self, i):
+			speed["i"] = i
+			self.log("test speed {:g}".format(test_speeds[i]))
+			for (lab, t), action in list(one.items()):   ## running: new speed now
+				self._run_one(lab, t, action)
+
+		def _stop_tests(self, quiet=False):
+			if test is not None:
+				try:
+					test("stop", 0.0)
+				except Exception as err:
+					self.log("stop failed: {}".format(err))
+			elif test_one is not None:
+				for lab, t in list(one):
+					self._run_one(lab, t, None)
+			if one and not quiet:
+				self.log("tests stopped")
+			one.clear()
+
+		def _beep(self, lab):
+			self.log("beep {}".format(lab))
+			try:
+				beep(lab)
+			except Exception as err:
+				self.log("beep {} failed: {}".format(lab, err))
 
 		def _exit(self):
-			if test is not None and tst["on"]:
-				self.deck_safe_test("stop", 0.0)
-				tst["on"] = None
+			if one:
+				self._stop_tests(quiet=True)
 			super()._exit()
-
-		def _all(self, on):
-			for r in rows:
-				skip[r["label"]] = set() if on else set(t for t, _ in r["cols"])
-
-		def _mains(self):
-			air.clear()
-			self.log("air: mains")
 
 		def _start(self):
 			done["result"] = {"skip": dict((k, sorted(v)) for k, v in skip.items() if v),
@@ -906,94 +944,115 @@ def select_pumps(rows, skip=None, air=(), preview=None, title="pumps", reverse=N
 												 for r in rows)
 			self._exit()
 
+		## -- the screen ------------------------------------------------------
+		def _block(self, r, lines):
+			"""One board: its name pad over a column per pump (+ air)."""
+			lab = r["label"]
+			cols = list(r["cols"])
+			has_air = bool(r.get("air"))
+			n = len(cols) + (1 if has_air else 0)
+			name = (self._pad("{} beep".format(lab), lambda lab=lab: "♪ " + lab,
+							  lambda: _paint((120, 90, 10), bold=True),
+							  lambda lab=lab: self._beep(lab), height=1)
+					if beep is not None else None)
+			parts = [name.window if name else text_cell("── {} ──".format(lab))]
+			lines["name"].append(name)
+			parts.append(VSplit([text_cell(text) for _, text in cols] +
+								([text_cell("air", style="#7fa0ff")] if has_air else []),
+								padding=1))
+			use = [self._pad("{} {}".format(lab, text),
+							 lambda t=t, lab=lab: "out" if t in skip.get(lab, ()) else "ON",
+							 lambda t=t, lab=lab: _paint(RED_DIM if t in skip.get(lab, ())
+														 else GREEN),
+							 lambda t=t, lab=lab: self._flip(lab, t)) for t, text in cols]
+			if has_air:
+				use.append(self._pad("{} air".format(lab),
+									 lambda lab=lab: "ON" if lab in air else "off",
+									 lambda lab=lab: _paint((0, 60, 255) if lab in air
+															else _scale((0, 60, 255), 0.18)),
+									 lambda lab=lab: self._flip_air(lab)))
+			lines["use"] += use
+			parts.append(VSplit([p.window for p in use], padding=1))
+			if rev is not None:
+				dirs = [self._pad("{} dir {}".format(lab, text),
+								  lambda t=t, lab=lab: "REV" if t in rev.get(lab, ()) else "fwd",
+								  lambda t=t, lab=lab: _paint(DOWN_COL if t in rev.get(lab, ())
+															  else _scale(DOWN_COL, 0.15)),
+								  lambda t=t, lab=lab: self._flip_dir(lab, t))
+						for t, text in cols]
+				lines["dir"] += dirs
+				parts.append(VSplit([p.window for p in dirs] +
+									([Window(width=CELL(), height=H)] if has_air else []),
+									padding=1))
+			if test_one is not None:
+				targets = [t for t, _ in cols] + (["air"] if has_air else [])
+				tests = [self._pad("{} test {}".format(lab, t),
+								   lambda t=t, lab=lab: MARK.get(one.get((lab, t)), "·"),
+								   lambda t=t, lab=lab: _paint(
+									   GREEN if one.get((lab, t)) == "fwd" else
+									   DOWN_COL if one.get((lab, t)) == "rev" else (50, 50, 50),
+									   bold=bool(one.get((lab, t)))),
+								   lambda t=t, lab=lab: self._cycle_one(lab, t))
+						 for t in targets]
+				lines["test"] += tests
+				parts.append(VSplit([p.window for p in tests], padding=1))
+			return HSplit(parts, padding=0), n
+
 		def _build(self):
-			out, grid = [], []
+			lines = {"name": [], "use": [], "dir": [], "test": []}
+			blocks, weights = [], []
 			for r in rows:
-				lab = r["label"]
-				pads = []
-				for t, text in r["cols"]:
-					pads.append(self._pad(
-						"{} {}".format(lab, text),
-						lambda t=t, text=text, lab=lab: "{}\n{}".format(
-							text, "off" if t in skip.get(lab, ()) else "ON"),
-						lambda t=t, lab=lab: _paint(RED_DIM if t in skip.get(lab, ()) else GREEN),
-						lambda t=t, lab=lab: self._flip(lab, t)))
-				cells = [p.window for p in pads] + [Window(width=CELL())
-													 for _ in range(width - len(pads))]
-				if r.get("air"):
-					a = self._pad("{} air".format(lab),
-								  lambda lab=lab: "air\n" + ("ON" if lab in air else "off"),
-								  lambda lab=lab: _paint((0, 60, 255) if lab in air
-														 else _scale((0, 60, 255), 0.18)),
-								  lambda lab=lab: self._flip_air(lab))
-					pads.append(a)
-					cells.append(a.window)
-				else:
-					cells.append(Window(width=CELL()))
-				name = Window(FormattedTextControl(lab), width=6, height=1,
-							  style="#d8d8d8 bold")
-				out.append(VSplit([name] + cells, padding=1))
-				grid.append([p.window for p in pads])
-				if rev is None:
-					continue
-				## the board's direction row: one fwd / REV pad under each channel
-				dirs = [self._pad(
-					"{} dir {}".format(lab, text),
-					lambda t=t, text=text, lab=lab: "{}\n{}".format(
-						text, "REV" if t in rev.get(lab, ()) else "fwd"),
-					lambda t=t, lab=lab: _paint(DOWN_COL if t in rev.get(lab, ())
-												else _scale(DOWN_COL, 0.15)),
-					lambda t=t, lab=lab: self._flip_dir(lab, t)) for t, text in r["cols"]]
-				dcells = ([p.window for p in dirs] +
-						  [Window(width=CELL()) for _ in range(width - len(dirs) + 1)])
-				dname = Window(FormattedTextControl(" dir"), width=6, height=1,
-							   style="#8a8a8a")
-				out.append(VSplit([dname] + dcells, padding=1))
-				grid.append([p.window for p in dirs])
-			if test is not None:
-				spd = self._pad("TEST SPEED", lambda: "test\n{:g}".format(test_speeds[tst["i"]]),
-								lambda: _paint((90, 90, 90)), self._test_speed,
-								width=Dimension(min=6, preferred=10))
-				fwd = self._pad("TEST FWD", lambda: "▶ FWD\nall",
-								lambda: _paint(GREEN if tst["on"] == "fwd" else _scale(GREEN, 0.25)),
-								lambda: self._test("fwd"), width=Dimension(min=6, preferred=10))
-				rvs = self._pad("TEST REV", lambda: "◀ REV\nall",
-								lambda: _paint(DOWN_COL if tst["on"] == "rev"
-											   else _scale(DOWN_COL, 0.25)),
-								lambda: self._test("rev"), width=Dimension(min=6, preferred=10))
-				stp = self._pad("TEST STOP", lambda: "■ STOP\ntest",
-								lambda: _paint((200, 20, 20) if tst["on"] else (90, 20, 20)),
-								lambda: self._test("stop"), width=Dimension(min=6, preferred=10))
-				tname = Window(FormattedTextControl(" test"), width=6, height=1,
-							   style="#8a8a8a")
-				out.append(VSplit([tname] + [p.window for p in (spd, fwd, rvs, stp)] +
-								  [Window(FormattedTextControl(
-									  " every mounted pump", style="#8a8a8a"), height=1)],
-								  padding=1))
-				grid.append([p.window for p in (spd, fwd, rvs, stp)])
-			out.append(Window(FormattedTextControl(lambda: " deck will show: " + (
-				self.safe(lambda: preview(skip, air), default="?") if preview else "")),
-				height=1, style="#c8c8c8"))
-			bottom = [self._pad("ALL ON", lambda: "ALL ON", lambda: _paint((40, 120, 40)),
-								lambda: self._all(True), width=Dimension(min=6, preferred=10)),
-					  self._pad("ALL OFF", lambda: "ALL OFF", lambda: _paint((110, 30, 30)),
-								lambda: self._all(False), width=Dimension(min=7, preferred=10)),
-					  self._pad("AIR MAINS", lambda: "AIR: MAINS",
-								lambda: _paint((0, 60, 255) if not air else _scale((0, 60, 255), 0.18)),
-								self._mains, width=Dimension(min=10, preferred=12)),
-					  self._pad("START", lambda: "START DECK ▶", lambda: _paint(GREEN),
-								self._start, width=Dimension(min=12, preferred=14)),
-					  self._pad("Exit", lambda: "Exit", lambda: _paint((70, 70, 70), bold=False),
-								self._exit, width=Dimension(min=4, preferred=8))]
-			out.append(VSplit([b.window for b in bottom], padding=1))
-			grid.append([b.window for b in bottom])
-			header = Window(FormattedTextControl(
-				lambda: " {} · SELECT · {} board{} · tap to include / exclude{}".format(
-					title, len(rows), "s" if len(rows) != 1 else "",
-					"" if rev is None else " · dir: fwd / REV")),
+				block, n = self._block(r, lines)
+				blocks.append(block)
+				weights.append(n)
+			labels = [text_cell("", width=LABEL_W), text_cell("pump", LABEL_W, "#8a8a8a"),
+					  Window(FormattedTextControl("\n use"), width=LABEL_W, height=H,
+							 style="#8a8a8a")]
+			if rev is not None:
+				labels.append(Window(FormattedTextControl("\n dir"), width=LABEL_W, height=H,
+									 style="#8a8a8a"))
+			if test_one is not None:
+				labels.append(Window(FormattedTextControl("\n test"), width=LABEL_W, height=H,
+									 style="#8a8a8a"))
+			board_row = VSplit([HSplit(labels)] + blocks, padding=3)
+
+			bottom = []
+			if test_one is not None:
+				for i, s in enumerate(test_speeds):
+					bottom.append(self._pad(
+						"speed {:g}".format(s), lambda s=s: "{:g}".format(s),
+						lambda i=i: _paint((200, 200, 200) if speed["i"] == i else (60, 60, 60),
+										   bold=speed["i"] == i),
+						lambda i=i: self._speed(i), height=H,
+						width=Dimension(min=3, preferred=6)))
+			if test is not None or test_one is not None:
+				bottom.append(self._pad("STOP TESTS", lambda: "■ STOP\ntests",
+										lambda: _paint((200, 20, 20) if one else (90, 20, 20)),
+										self._stop_tests, height=H,
+										width=Dimension(min=6, preferred=10)))
+			go = [self._pad("START", lambda: "START DECK ▶", lambda: _paint(GREEN),
+							self._start, height=H, width=Dimension(min=12, preferred=16)),
+				  self._pad("Exit", lambda: "Exit", lambda: _paint((70, 70, 70), bold=False),
+							self._exit, height=H, width=Dimension(min=4, preferred=8))]
+			speed_label = Window(FormattedTextControl("\n speed" if test_one else ""),
+								 width=LABEL_W, height=H, style="#8a8a8a")
+			bottom_row = VSplit([speed_label] + [p.window for p in bottom] + [Window()] +
+								[p.window for p in go], padding=1)
+
+			grid = []
+			for key in ("name", "use", "dir", "test"):
+				row = [p.window for p in lines[key] if p is not None]
+				if row:
+					grid.append(row)
+			grid.append([p.window for p in bottom + go])
+
+			header = Window(FormattedTextControl(lambda: " {} · SELECT · deck will show: {}".format(
+				title, self.safe(lambda: preview(skip, air), default="?") if preview else "?")
+				+ ("" if air else " · mains air")),
 				height=1, style="class:header")
 			log_line = Window(FormattedTextControl(self._log_text), height=1)
-			return HSplit([header] + out + [log_line]), grid
+			return HSplit([header, Window(height=1), board_row, Window(height=1),
+						   bottom_row, Window(), log_line]), grid
 
 	view = Selector()
 	with QuietTerminal(lambda text, level="info": None):
