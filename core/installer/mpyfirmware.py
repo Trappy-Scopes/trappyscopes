@@ -473,7 +473,38 @@ _WIPE_SCRIPT = (
 )
 
 
-def wipe(console=None, dry_run=False, port=None):
+## The board's own files: written on the device (configure board, first
+## boot), never in the firmware repo, so a wipe would lose them. Kept by
+## default -- read to the host before the wipe, written back after it, and
+## a copy left in KEEP_BACKUP_DIR. 10 Dec 2026, AI Generated (Claude).
+KEEP_FILES = ("board.py", "secrets.py", "webrepl_cfg.py")
+KEEP_BACKUP_DIR = os.path.join(os.path.expanduser("~"), "pico_backups")
+
+
+def _backup_kept(board_, chosen, console, names=KEEP_FILES):
+    """{name: bytes} of the KEEP_FILES the device has; each also saved under
+    KEEP_BACKUP_DIR/<serial>/<timestamp>/ so nothing depends on the device
+    surviving the wipe."""
+    import time
+    kept = {}
+    for name in names:
+        try:
+            if board_.fs_exists(name):
+                kept[name] = board_.fs_readfile(name)
+        except Exception as e:
+            console.print(f"[yellow]Could not read {name}: {e}[/yellow]")
+    if kept:
+        where = os.path.join(KEEP_BACKUP_DIR, chosen.serial_number or "unknown",
+                             time.strftime("%Y%m%d_%H%M%S"))
+        os.makedirs(where, exist_ok=True)
+        for name, data in kept.items():
+            with open(os.path.join(where, name), "wb") as f:
+                f.write(data)
+        console.print(f"[dim]Kept {', '.join(kept)} -- copy in {where}[/dim]")
+    return kept
+
+
+def wipe(console=None, dry_run=False, port=None, keep=None, resync=None):
     """
     `port` (from the launcher's "Select device") is used directly if
     it's still connected, skipping the picker -- see pick_device().
@@ -492,28 +523,53 @@ def wipe(console=None, dry_run=False, port=None):
     normal sync can never clean up on its own (sync_files() only adds or
     updates, it never deletes) -- confirmed the hard way, not
     speculatively.
+
+    keep (asked if None, default yes): the board's own files (KEEP_FILES --
+    board.py with its name and circuit_id, secrets.py, webrepl_cfg.py) are
+    read first, backed up on the host and written back after the wipe, so
+    a clean firmware folder does not mean configuring the board again.
+    resync (asked if None, default yes): sync pico_firmware straight after.
     """
     console = console or Console()
     chosen = pick_device(console, preselected=port)
     if chosen is None:
         return
 
-    console.print(f"[red]This deletes EVERYTHING on {chosen.device}'s filesystem.[/red]")
+    if keep is None:
+        keep = Confirm.ask(f"Keep the board's own files ({', '.join(KEEP_FILES)})?",
+                           default=True)
+    console.print(f"[red]This deletes "
+                  f"{'everything else' if keep else 'EVERYTHING'} on "
+                  f"{chosen.device}'s filesystem.[/red]")
     if not Confirm.ask("Proceed?", default=False):
         return
+    wiped = False
 
     board_ = None
     try:
         board_ = pyboard.Pyboard(chosen.device, 115200)
         board_.enter_raw_repl()
+        kept = _backup_kept(board_, chosen, console) if keep else {}
         if dry_run:
-            console.print("[dim]Dry run -- would delete everything under /[/dim]")
+            console.print("[dim]Dry run -- would delete everything under /"
+                          + (f" and write back {', '.join(kept)}" if kept else "") + "[/dim]")
             return
         output = board_.exec_(_WIPE_SCRIPT).decode().strip()
         if output == "wiped":
+            wiped = True
             console.print(f"[green]{chosen.device} filesystem wiped.[/green]")
         else:
             console.print(f"[yellow]Unexpected output: {output}[/yellow]")
+        for name, data in kept.items():
+            try:
+                board_.fs_writefile(name, data)
+                console.print(f"[green]{name} written back.[/green]")
+            except Exception as e:
+                console.print(f"[red]{name} NOT written back ({e}) -- the copy is in "
+                              f"{KEEP_BACKUP_DIR}.[/red]")
+        if "board.py" in kept:
+            console.print("[dim]board.py:[/dim]")
+            console.print(kept["board.py"].decode(errors="replace"), markup=False)
     except Exception as e:
         console.print(f"[red]Wipe failed: {e}[/red]")
     finally:
@@ -526,6 +582,11 @@ def wipe(console=None, dry_run=False, port=None):
                 board_.close()
             except Exception:
                 pass
+    if wiped and not dry_run:
+        if resync is None:
+            resync = Confirm.ask("Sync pico_firmware onto it now?", default=True)
+        if resync:
+            sync(console=console, port=chosen.device)
 
 
 if __name__ == "__main__":
