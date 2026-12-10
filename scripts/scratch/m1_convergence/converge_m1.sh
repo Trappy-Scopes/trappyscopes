@@ -17,7 +17,7 @@
 #   ./converge_m1.sh --verify   # exits 1 on any mismatch
 #
 # Does not use rpi-update, does not touch config.txt, cmdline.txt, the kernel, the data drive or the
-# network. No apt-mark hold. Backups: /var/backups/converge_m1/<timestamp>.
+# network. Installs rpi-eeprom if missing (its automatic boot-time update masked). No apt-mark hold. Backups: /var/backups/converge_m1/<timestamp>.
 # Exit codes: 0 ok / in sync, 1 error or mismatch, 2 usage.
 
 set -euo pipefail
@@ -58,7 +58,7 @@ verify() {
 # ---- preflight ---------------------------------------------------------------------------------------------
 say "== preflight on $(hostname)"
 grep -q "Raspberry Pi 4" /proc/device-tree/model || die "not a Pi 4"
-for c in vcgencmd rpi-eeprom-update apt-get dpkg-deb; do command -v "$c" >/dev/null || die "$c missing"; done
+for c in vcgencmd apt-get dpkg-deb; do command -v "$c" >/dev/null || die "$c missing"; done
 case "$(hostname)" in *[Mm]1|*[Mm]1[!0-9]*) ;; *) say "   WARNING: hostname $(hostname) does not look like M1" ;; esac
 if [ "$FORCE_BUSY" -eq 0 ] && pgrep -af "trappyscope|startup\.py|capture|rpicam|libcamera" >/dev/null 2>&1; then
   pgrep -af "trappyscope|startup\.py|capture|rpicam|libcamera" | head -5 >&2
@@ -96,10 +96,16 @@ else
 fi
 
 # ---- find pieeprom-2025-05-08.bin --------------------------------------------------------------------------
-IMG=""
+# rpi-eeprom (rpi-eeprom-update, the images) was never installed on M1/M6, which is why their
+# bootloaders stayed at 2022. If missing, install the rpi-eeprom version that ships the 2025-05-08 image
+# and mask rpi-eeprom-update.service, which would otherwise update the EEPROM to the package's newest
+# image at the next boot -- past 2025-05-08 and away from the fleet.
+IMG=""; EE_VER=""; NEED_EE=0
+command -v rpi-eeprom-update >/dev/null || NEED_EE=1
 if [ "$(boot_date)" = "$WANT_BOOT_DATE" ]; then say "   bootloader already $WANT_BOOT_DATE"
 else
-  IMG="$(find /lib/firmware/raspberrypi/bootloader-2711 -name "pieeprom-$WANT_BOOT_DATE.bin" 2>/dev/null | head -1 || true)"
+  [ "$NEED_EE" -eq 1 ] && say "   rpi-eeprom is not installed; it will be"
+  [ "$NEED_EE" -eq 0 ] && IMG="$(find /lib/firmware/raspberrypi/bootloader-2711 -name "pieeprom-$WANT_BOOT_DATE.bin" 2>/dev/null | head -1 || true)"
   if [ -z "$IMG" ]; then
     say "== looking for pieeprom-$WANT_BOOT_DATE.bin in the rpi-eeprom versions apt offers"
     for v in $(apt-cache madison rpi-eeprom | awk '{print $3}' | sort -u); do
@@ -107,11 +113,17 @@ else
       ( cd "$d" && apt-get download -qq "rpi-eeprom=$v" >/dev/null 2>&1 ) || { say "   $v  (download failed)"; continue; }
       dpkg-deb -x "$d"/*.deb "$d/x"
       f="$(find "$d/x" -path '*bootloader-2711*' -name "pieeprom-$WANT_BOOT_DATE.bin" | head -1)"
-      if [ -n "$f" ]; then IMG="$f"; say "   $v  MATCH"; break; else say "   $v  no"; fi
+      if [ -n "$f" ]; then IMG="$f"; EE_VER="$v"; say "   $v  MATCH"; break; else say "   $v  no"; fi
     done
   fi
   [ -n "$IMG" ] || die "pieeprom-$WANT_BOOT_DATE.bin not found locally or in any rpi-eeprom apt offers; nothing changed"
   say "   image: $IMG"
+  if [ "$NEED_EE" -eq 1 ]; then
+    sim="$(apt-get install -s "rpi-eeprom=$EE_VER" 2>&1)"
+    printf '%s\n' "$sim" | grep -E '^(Inst|Remv)' | sed 's/^/   apt would: /'
+    if printf '%s\n' "$sim" | grep -E '^(Inst|Remv)' | grep -qE 'linux-(image|headers|kbuild)|raspi-firmware'; then
+      die "installing rpi-eeprom=$EE_VER would also change kernel/firmware packages; stopping"; fi
+  fi
 fi
 
 if [ -z "$FW_VER" ] && [ -z "$IMG" ]; then say "nothing to do"; verify; exit $?; fi
@@ -120,6 +132,7 @@ if [ "$MODE" = plan ]; then
   say; say "== dry run: nothing changed. With --apply this would:"
   say "   1. back up versions, EEPROM config, config.txt, cmdline.txt, dpkg -l to /var/backups/$NAME/<time>"
   [ -n "$FW_VER" ] && say "   2. apt-get install --allow-downgrades $FW_PKG=$FW_VER   (GPU firmware $WANT_GPU_HASH)"
+  [ "$NEED_EE" -eq 1 ] && say "   2b. apt-get install rpi-eeprom=$EE_VER, then systemctl mask rpi-eeprom-update.service (no automatic EEPROM updates)"
   [ -n "$IMG" ]    && say "   3. rpi-eeprom-update -d -f pieeprom-$WANT_BOOT_DATE.bin   (written at the next reboot; keeps the board's EEPROM config)"
   exit 0
 fi
@@ -138,6 +151,13 @@ if [ -n "$FW_VER" ]; then
 fi
 if [ -n "$IMG" ]; then
   $SUDO cp "$IMG" "$BK/"
+  if [ "$NEED_EE" -eq 1 ]; then
+    say "== install rpi-eeprom=$EE_VER (automatic EEPROM updates masked)"
+    # mask first, so the package's own postinst/boot service cannot move the EEPROM on its own
+    $SUDO systemctl mask rpi-eeprom-update.service >/dev/null 2>&1 || true
+    $SUDO DEBIAN_FRONTEND=noninteractive apt-get install -y "rpi-eeprom=$EE_VER"
+    $SUDO systemctl mask rpi-eeprom-update.service
+  fi
   say "== stage bootloader $WANT_BOOT_DATE"
   # -d: keep the EEPROM config already on the board (BOOT_ORDER etc.)
   $SUDO rpi-eeprom-update -d -f "$BK/$(basename "$IMG")"
