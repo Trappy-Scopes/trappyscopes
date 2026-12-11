@@ -861,11 +861,28 @@ class Experiment(ExpSync, ExpNotebook, ClockGroup, ExpGit, ExpPolicy):
 	### User text & metadata entry
 
 
+	## AI Generated -- two kinds of note. A user_note is written by a human:
+	## exp <= "...", exp.notebook = "...", write(), write_lines(). A
+	## machine_note is written by code: scripts, scheduled jobs, the
+	## framework. Only humans write user_notes. Each records who wrote it
+	## in `by`: the logged-in user for a user_note, the scope id for a
+	## machine_note. The notebook shows both, with `by` as a column.
+
 	@is_event
 	@autosave
 	def note(self, string):
-		self.log("user_note", attribs={"note": string})
+		"""A human's note (user_note). Scripts use machine_note()."""
+		self.log("user_note", attribs={"note": string, "by": User.name()})
 		return Panel(string, title=f"Noted! @ {self.expclock.time_elapsed():.3f}")
+
+	@is_event
+	@autosave
+	def machine_note(self, string):
+		"""AI Generated -- a note written by code (machine_note), signed with
+		this scope's id. Every script writes its notes here, never note()."""
+		self.log("machine_note", attribs={"note": string, "by": Share.scopeid})
+		return Panel(string, style="yellow",
+					 title=f"Machine note ({Share.scopeid}) @ {self.expclock.time_elapsed():.3f}")
 
 	def write(self):
 		"""
@@ -874,6 +891,21 @@ class Experiment(ExpSync, ExpNotebook, ClockGroup, ExpGit, ExpPolicy):
 		inp = Prompt.ask("[blue] User Note >>> ")
 		self.note(inp)
 		return inp
+
+	def write_lines(self, text=""):
+		"""AI Generated -- a multi-line user note, typed in a dialog box.
+
+		Enter starts a new line; Tab reaches the buttons, or Esc then Enter
+		saves. The whole text is one user_note, line breaks kept. Cancelling,
+		or saving an empty box, records nothing. `text` pre-fills the box.
+		"""
+		from core.idioms.formdialog import text_dialog
+		typed = text_dialog("User note", text=text, ok_text="Note")
+		if typed is None or not typed.strip():
+			print("[yellow]Nothing noted.")
+			return None
+		print(self.note(typed.rstrip()))
+		return None
 
 	@is_event
 	@autosave

@@ -166,6 +166,59 @@ def form_dialog(title, fields, sections=None, ok_text="Save",
 	return values
 
 
+def text_dialog(title, text="", ok_text="Save", cancel_text="Cancel",
+				hint="Tab: buttons    Esc then Enter: save"):
+	"""AI Generated -- a bordered dialog around one multi-line text box.
+
+	Enter starts a new line inside the box, so the buttons are reached with
+	Tab (or the mouse). Esc then Enter saves from inside the text, the same
+	chord prompt_toolkit's own multi-line prompts use.
+
+	Returns the text exactly as typed, or None if the operator cancelled.
+	As with form_dialog, deciding what an empty text means is the caller's.
+	"""
+	columns, lines = shutil.get_terminal_size()
+	area = TextArea(text=text, multiline=True, wrap_lines=True, scrollbar=True,
+					width=max(40, min(100, columns - 12)),
+					height=max(5, min(15, lines - 12)))
+
+	result = {"saved": False}
+
+	def save_handler():
+		result["saved"] = True
+		get_app().exit()
+
+	def cancel_handler():
+		result["saved"] = False
+		get_app().exit()
+
+	dialog = Dialog(
+		title=title,
+		body=HSplit([area, Label(text=hint)], padding=0),
+		buttons=[Button(text=ok_text, handler=save_handler),
+				 Button(text=cancel_text, handler=cancel_handler)],
+		with_background=True,
+	)
+
+	bindings = KeyBindings()
+	bindings.add("tab")(focus_next)
+	bindings.add("s-tab")(focus_previous)
+
+	@bindings.add("escape", "enter")
+	def _save(event):
+		save_handler()
+
+	Application(
+		layout=Layout(dialog, focused_element=area),
+		key_bindings=merge_key_bindings([load_key_bindings(), bindings]),
+		mouse_support=True,
+		full_screen=True,
+		cursor=CursorShape.BLINKING_BLOCK,
+	).run()
+
+	return area.text if result["saved"] else None
+
+
 def _navigation_bindings(grid):
 	"""Arrow-key movement over a grid of TextAreas.
 
