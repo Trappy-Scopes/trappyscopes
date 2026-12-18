@@ -121,8 +121,11 @@ def _mfield_bind(keys, code, description):
 
 from core.bookkeeping.user import User
 User.login(MFIELD_USER)
-mfield_beacon_pulse()
-mfield_light(MFIELD_LIGHT_V)
 _mfield_bind("esc 1", "mfield_light()", "White LED on/off")
 _mfield_bind("esc 2", "mfield_preview()", "Camera preview on/off")
+try:
+	mfield_beacon_pulse()
+	mfield_light(MFIELD_LIGHT_V)
+except Exception as e:  # no Pico (unplugged or busy): start anyway, without light or beacon
+	print(f"[red]Mfield: Pico '{MFIELD_PICO}' not reachable, light and beacon not set: {e}[/red]")
 print("Mfield: Esc, 1 = light on/off   Esc, 2 = preview on/off")
