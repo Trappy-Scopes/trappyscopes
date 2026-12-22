@@ -18,6 +18,7 @@ import datetime
 
 ## AI generated (Claude, Anthropic), 2026-12. Runs on main and dev.
 
+import logging as log
 import os
 import shutil
 import time
@@ -45,9 +46,10 @@ and then the brightness of frames from the middle of each clip is measured.
 
     create_exp()      open the experiment and set exp.params
     check_levels()    ~1 min, before leaving: lowest and highest gain only
-    run_all()         scan() then analyse(), unattended (~15 min, ~9 GB), at the
-                      default 18 ms. Shows the headroom: high gains saturate.
-    run_all(exposure_ms=6)   the same at 6 ms, also in the same experiment
+    run_all()         unattended: the whole scan and analysis at 18 ms, then again
+                      at 6 ms (exposures_ms). ~40 min, up to ~18 GB. 18 ms shows
+                      the headroom: high gains saturate.
+    run_all(exposure_ms=6)   only one scan, at this exposure
     close_exp()       close the experiment
 
     scan()            the recordings only
@@ -91,10 +93,11 @@ def create_exp(**overrides):
 		"scan_seeds": [],             ## the seed of each scan, filled by scan()
 		"light": [0.5, 0, 0],
 		"light_warmup_s": 60,         ## LED on before the first clip
-		## Fixed during a scan. 18 ms is the camera default: the scan shows the
-		## headroom, so the higher gains are expected to saturate. 6 ms keeps
-		## more of the gain range unsaturated: run_all(exposure_ms=6).
-		"exposure_ms": 18,
+		## One scan each, in this order. 18 ms is the camera default: it shows
+		## the headroom, so the higher gains are expected to saturate. 6 ms
+		## keeps more of the gain range unsaturated.
+		"exposures_ms": [18, 6],
+		"exposure_ms": 18,            ## of the current scan, set by run_all()
 		"fps": 25,
 		"quality": 100,
 		"warmup_s": 1,                ## start of each clip, not analysed
@@ -203,6 +206,21 @@ def scan_order(contrasts, gains, n_passes, seed):
 	return order
 
 
+def enough_space(n_scans):
+	"""Is there room for n_scans scans, plus 2 GB? Says so if not."""
+	exp = Experiment.current
+	p = exp.params
+	clips = n_scans * p["n_passes"] * len(p["contrasts"]) * len(p["gains"])
+	need_gb = clips * (p["warmup_s"] + p["clip_s"]) * p["est_mb_per_s"] / 1000
+	free_gb = shutil.disk_usage(exp.exp_dir).free / 1e9
+	if free_gb >= need_gb + 2:
+		return True
+	print(Panel(f"{n_scans} scan(s) need ~{need_gb:.1f} GB plus 2 GB spare; {free_gb:.1f} GB "
+				f"free. Free some space, or set exp.params['n_passes'] = 1.",
+				title="not enough disk space: nothing recorded", style="red"))
+	return False
+
+
 def scan():
 	"""Record every contrast x gain, n_passes times. Nothing is analysed yet."""
 	exp = Experiment.current
@@ -213,11 +231,7 @@ def scan():
 	settings = scan_order(p["contrasts"], p["gains"], p["n_passes"], seed)
 	tsec = p["warmup_s"] + p["clip_s"]
 
-	need_gb = len(settings) * tsec * p["est_mb_per_s"] / 1000
-	free_gb = shutil.disk_usage(exp.exp_dir).free / 1e9
-	if free_gb < need_gb + 2:
-		print(Panel(f"Needs ~{need_gb:.1f} GB plus 2 GB spare; {free_gb:.1f} GB free.",
-					title="not enough disk space", style="red"))
+	if not enough_space(1):
 		return False
 
 	p["scan_seeds"].append(seed)
@@ -394,16 +408,30 @@ def check_levels():
 								 **brightness(path, build_index(path))})
 	show(rows)
 	print("The highest gain may well be saturated: the scan finds where that starts. "
-		  "If the lowest gain is already saturated, lower exp.params['exposure_ms'].")
+		  "If the lowest gain is already saturated, lower exp.params['exposures_ms'].")
 
 
 def run_all(exposure_ms=None):
-	"""The unattended run: the scan, then the analysis. exposure_ms changes the
-	exposure of this scan and of the following ones."""
-	if exposure_ms is not None:
-		Experiment.current.params["exposure_ms"] = exposure_ms
-	if scan():
-		analyse()
+	"""The unattended run: for each of exposures_ms, the scan and its analysis.
+	exposure_ms: only one scan, at this exposure. An error in one scan or
+	analysis is logged and the next one still runs."""
+	exp = Experiment.current
+	exposures = exp.params["exposures_ms"] if exposure_ms is None else [exposure_ms]
+	if not enough_space(len(exposures)):      ## for all of them, before starting
+		return
+	for i, ms in enumerate(exposures):
+		print(Panel(f"Scan {i + 1} of {len(exposures)}: {ms} ms exposure", style="purple"))
+		exp.params["exposure_ms"] = ms
+		exp.params["clips"] = []
+		for step in (scan, analyse):
+			try:
+				step()
+			except Exception as e:
+				log.exception(f"{step.__name__} at {ms} ms failed")
+				exp.log("step_failed", attribs={"step": step.__name__, "exposure_ms": ms,
+												"error": f"{type(e).__name__}: {e}"})
+				exp.__save__()
+	print(Panel("All scans finished. Close the run: close_exp()", style="green"))
 
 
 def close_exp():
