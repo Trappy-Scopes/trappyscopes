@@ -39,7 +39,8 @@ __description__ = \
 
 Put a blank target in place. Light and exposure stay fixed. For every contrast
 and gain the camera is closed, reopened with the new setting, warmed up, and a
-3 s clip is recorded. Only when the whole scan is done are the clips indexed,
+3 s clip is recorded. The order is random, balanced over the passes, with a new
+seed per scan, saved in the experiment (scan_order event). Only when the whole scan is done are the clips indexed,
 and then the brightness of frames from the middle of each clip is measured.
 
     create_exp()      open the experiment and set exp.params
@@ -85,6 +86,9 @@ def create_exp(**overrides):
 		"contrasts": [1.0, 2.0],      ## 2.0 is the camera default
 		"gains": [1, 1.25, 1.5, 1.75, 2, 2.5, 3, 3.5, 4, 5, 6, 8, 10, 12, 16],
 		"n_passes": 3,                ## the whole scan is repeated
+		"shuffle": True,              ## False: plain raster scan
+		"seed": None,                 ## None: a new one per scan; a number repeats an order
+		"scan_seeds": [],             ## the seed of each scan, filled by scan()
 		"light": [0.5, 0, 0],
 		"light_warmup_s": 60,         ## LED on before the first clip
 		## Fixed during a scan. 18 ms is the camera default: the scan shows the
@@ -177,12 +181,36 @@ class fixed_light:
 		scope.cam.config["controls"].update(self.controls)
 
 
+def scan_order(contrasts, gains, n_passes, seed):
+	"""[(pass_no, contrast, gain), ...] in recording order.
+
+	The settings are split at random into n_passes groups. Every pass records
+	all groups, reshuffled inside, but starts with a different group (ABC, BCA,
+	CAB). So each setting is recorded once early, once in the middle and once
+	late in a pass, and a drift within the passes does not follow the gain.
+	seed None gives the plain raster scan."""
+	settings = [(c, g) for c in contrasts for g in gains]
+	if seed is None:
+		return [(pass_no, c, g) for pass_no in range(n_passes) for c, g in settings]
+	rng = np.random.default_rng(seed)
+	settings = [settings[i] for i in rng.permutation(len(settings))]
+	groups = [settings[i::n_passes] for i in range(n_passes)]
+	order = []
+	for pass_no in range(n_passes):
+		for i in range(n_passes):
+			group = groups[(pass_no + i) % n_passes]
+			order += [(pass_no, *group[k]) for k in rng.permutation(len(group))]
+	return order
+
+
 def scan():
 	"""Record every contrast x gain, n_passes times. Nothing is analysed yet."""
 	exp = Experiment.current
 	p = exp.params
-	settings = [(pass_no, contrast, gain) for pass_no in range(p["n_passes"])
-				for contrast in p["contrasts"] for gain in p["gains"]]
+	seed = None
+	if p["shuffle"]:
+		seed = p["seed"] if p["seed"] is not None else np.random.SeedSequence().entropy
+	settings = scan_order(p["contrasts"], p["gains"], p["n_passes"], seed)
 	tsec = p["warmup_s"] + p["clip_s"]
 
 	need_gb = len(settings) * tsec * p["est_mb_per_s"] / 1000
@@ -192,6 +220,10 @@ def scan():
 					title="not enough disk space", style="red"))
 		return False
 
+	p["scan_seeds"].append(seed)
+	exp.log("scan_order", attribs={"seed": seed, "exposure_ms": p["exposure_ms"],
+								   "order": [list(s) for s in settings]})
+	exp.__save__()
 	p["clips"] = []
 	with fixed_light(p["light_warmup_s"]):
 		for clip_no, (pass_no, contrast, gain) in enumerate(settings):
