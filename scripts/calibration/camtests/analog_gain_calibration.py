@@ -32,7 +32,7 @@ from rich.table import Table
 from expframework.experiment import Experiment
 from hive.assembly import ScopeAssembly
 from scripts.calibration.camtests.mjpeg_random_access_test import (
-	DECODER, INDEXER, build_index, count_timestamps, decode)
+	DECODER, INDEXER, build_index, count_timestamps, decode, drop_cache)
 
 
 __description__ = \
@@ -62,7 +62,7 @@ STREAMS = {
 		monitors=["clip_no", "file", "contrast", "gain", "exposure_ms", "config"],
 		measurements=["gain_actual", "digital_gain", "exposure_actual_ms", "ok"]),
 	"indexing": dict(
-		monitors=["clip_no", "file", "size_mb"],
+		monitors=["clip_no", "file", "exposure_ms", "size_mb", "indexer", "cache_dropped"],
 		measurements=["index_s", "n_frames", "n_timestamps"]),
 	"gain_calibration": dict(
 		monitors=["clip_no", "file", "contrast", "gain", "pass_no", "exposure_ms", "frames"],
@@ -297,17 +297,23 @@ def analyse():
 		print(Panel("No clips: call scan() first.", style="red"))
 		return
 
-	indexes = {}
+	indexes, index_total_s = {}, 0.0
 	for c in p["clips"]:
+		## Timed from the disk, not from RAM, as in mjpeg_random_access_test.
+		dropped = drop_cache(c["path"])
 		t0 = time.perf_counter()
 		offsets = build_index(c["path"])
 		index_s = time.perf_counter() - t0
+		index_total_s += index_s
 		indexes[c["clip_no"]] = offsets
 		add_row("indexing", clip_no=c["clip_no"], file=os.path.basename(c["path"]),
+			exposure_ms=p["exposure_ms"], indexer=INDEXER, cache_dropped=dropped,
 			size_mb=round(os.path.getsize(c["path"]) / 1e6, 1), index_s=round(index_s, 4),
 			n_frames=len(offsets), n_timestamps=count_timestamps(c["path"]))
 	exp.__save__()
-	print(f"Indexed {len(indexes)} clips.")
+	mb = sum(os.path.getsize(c["path"]) for c in p["clips"]) / 1e6
+	print(f"Indexed {len(indexes)} clips, {mb:.0f} MB in {index_total_s:.1f} s "
+		  f"({mb / index_total_s:.0f} MB/s).")
 
 	rows = []
 	for c in p["clips"]:
