@@ -61,6 +61,9 @@ raspberrypi = ["picamera2==0.3.31"]
 # Allied Vision cameras (Vimba X): the same lock as
 # hardware-profiles/AlliedVisionCamera/requirements.txt; change both together.
 AlliedVisionCamera = ["vmbpy==1.2.3"]
+# The napari GUI (gui/napari_live.py): the same lock as
+# hardware-profiles/napari/requirements.txt, which explains the PyQt6 pin.
+napari = ["napari==0.10.1", "PyQt6==6.7.1", "PyQt6-Qt6==6.7.3"]
 
 [project.scripts]
 trappyscope = "launcher:main"

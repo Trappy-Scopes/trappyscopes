@@ -109,6 +109,10 @@ class Camera(AbstractCamera):
 				self._apply()
 		return self.config
 
+	def set(self, **controls):
+		"""Change controls live, e.g. set(exposure=-6, gain=10); same call as the other drivers."""
+		return self.configure(**controls)
+
 	def _apply(self):
 		cap, c = self.cap, self.config
 		if not self.is_file:

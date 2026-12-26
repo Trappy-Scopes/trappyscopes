@@ -1,0 +1,14 @@
+# napari 0.10 runs on Qt6 only (PyQt5 was dropped in 0.10.0).
+#
+# PyQt6 is pinned to 6.7.1 with Qt 6.7.3: the last wheels built for glibc 2.28,
+# so they install on Raspberry Pi OS Bookworm (glibc 2.36) and the Jetson's
+# Ubuntu 22.04 (2.35). Every newer PyQt6 aarch64 wheel needs glibc 2.39, and
+# without the pin pip/uv would try, and fail, to compile Qt from source.
+# --only-binary makes that a clear error instead of a long failed build.
+# Checked with `uv pip compile` against trappyscopes for aarch64 Bookworm,
+# Jetson and trixie on 2026-12-26.
+--only-binary pyqt6
+--only-binary pyqt6-qt6
+napari==0.10.1
+PyQt6==6.7.1
+PyQt6-Qt6==6.7.3

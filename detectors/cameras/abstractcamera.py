@@ -85,7 +85,9 @@ class Camera(Detector):
 		"""
 		if self._streaming and self._latest is not None:
 			return self._latest.copy()
-		return self._grab()
+		frame = self._grab()
+		self._end_stream()
+		return frame
 
 	def frames(self, tsec=None, n=None):
 		"""
@@ -110,6 +112,11 @@ class Camera(Detector):
 		finally:
 			self._streaming = False
 			self._latest = None
+			self._end_stream()
+
+	def _end_stream(self):
+		"""Driver hook: called when a frames() loop ends (e.g. stop the camera)."""
+		pass
 
 	def stop(self):
 		"""End a running frames() loop (safe to call from another thread)."""

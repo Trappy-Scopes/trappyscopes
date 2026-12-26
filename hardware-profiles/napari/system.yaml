@@ -1,0 +1,26 @@
+# What Qt6's X11 backend (xcb) and napari's OpenGL canvas need on Debian/Ubuntu.
+# A Raspberry Pi OS desktop image has most of these already; Lite and the
+# Jetson's console image do not. apt_only: none of these exist on brew.
+#
+# Display: napari draws with OpenGL 2.1, which the Pi 4/5 GPU provides. On a
+# Wayland desktop (Bookworm's default) run it through XWayland if the canvas
+# stays black: QT_QPA_PLATFORM=xcb. Check the renderer with `glxinfo -B`.
+
+native: []
+
+apt_only:
+  - libxcb-cursor0      # required by Qt >= 6.5's xcb platform plugin
+  - libxkbcommon-x11-0
+  - libxcb-icccm4
+  - libxcb-image0
+  - libxcb-keysyms1
+  - libxcb-randr0
+  - libxcb-render-util0
+  - libxcb-shape0
+  - libxcb-xinerama0
+  - libxcb-xkb1
+  - libgl1
+  - libegl1
+  - mesa-utils          # glxinfo -B: which GPU driver napari will draw with
+
+conda_forge: []

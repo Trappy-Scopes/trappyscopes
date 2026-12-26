@@ -1,0 +1,11 @@
+# Optional profile: the napari GUI (gui/napari_live.py), on any machine.
+# Not Micro-Manager: that is a separate profile.
+#
+# Opt-in, because napari is software, not hardware: nothing detects it. To
+# select it, create the marker file and run the installer again:
+#
+#   touch ~/trappyverse/enable-napari
+#
+# It stacks with the board's own profile (raspberrypi, jetson, ...).
+name: napari
+detect: "test -e $HOME/trappyverse/enable-napari"

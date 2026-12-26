@@ -1,100 +1,141 @@
 """
 napari live view for any Trappy-Scopes camera.
 
-Uses only the cameras' frame-level calls (snap, frames, stop), so it works
-for every driver that implements them and needs nothing camera-specific.
-The camera streams in a worker thread; the screen is refreshed at most
-`max_fps` times a second (frames in between are skipped, not queued, so the
-view never lags behind the camera).
+Uses only the cameras' frame-level calls (snap, frames, stop) and read(), so
+it works for every driver that implements _grab() and needs nothing
+camera-specific. The camera streams in a worker thread; the screen is
+refreshed at most `max_fps` times a second (frames in between are skipped,
+not queued, so the view never lags behind the camera).
+
+From the CLI or a script:
 
     from gui.napari_live import show
     show(scope.cam)              # blocks until the window is closed
     show(scope.cam, tsec=20)     # closes itself after 20 s
 
-    viewer, worker = live(scope.cam)   # non-blocking, inside a running Qt loop
+From a shell (test tool; the camera comes from trappyconfig.yaml's devices.cam):
+
+    python -m gui.napari_live
+    python -m gui.napari_live --tsec 20 --screenshot live.png
+    python -m gui.napari_live --kind detectors.cameras.opencv_webcam.Camera --kwargs '{"source": 0}'
 """
 import os
 import time
 
 
-def live(cam, viewer=None, max_fps=15, name="live"):
-	"""Add a live layer fed by cam.frames() to `viewer` (new one if None)."""
-	import napari
-	from napari.qt.threading import thread_worker
+class LiveView:
+	"""A live image layer in a napari viewer, fed by cam.frames() in a worker thread."""
 
-	if viewer is None:
-		viewer = napari.Viewer(title=f"Trappy-Scopes live: {cam!r}")
-	first = cam.snap()
-	rgb = first.ndim == 3
-	layer = viewer.add_image(first, name=name, rgb=rgb,
-							 contrast_limits=(0, 255) if first.dtype.name == "uint8" else None)
-	viewer.reset_view()
-	stats = {"cam_n": 0, "shown_n": 0, "t0": time.monotonic()}
+	def __init__(self, cam, viewer, max_fps=15, name="live"):
+		self.cam, self.viewer, self.max_fps = cam, viewer, max_fps
+		first = cam.snap()
+		self.layer = viewer.add_image(first, name=name, rgb=first.ndim == 3,
+									  contrast_limits=(0, 255) if first.dtype.name == "uint8" else None)
+		viewer.reset_view()
+		self.stats = {"cam_n": 0, "shown_n": 0, "t0": time.monotonic()}
+		self.dock = _controls(self)
+		viewer.window.add_dock_widget(self.dock, area="right", name="camera")
+		self._on_close = _OnClose(self.close)    ## napari has no close signal: catch Qt's Close event
+		viewer.window._qt_window.installEventFilter(self._on_close)
+		self.worker = None
+		self.start()
 
-	@thread_worker
-	def stream():
-		gap = 1.0 / max_fps
-		last = 0.0
-		for frame, meta in cam.frames():
-			stats["cam_n"] += 1
-			now = time.monotonic()
-			if now - last >= gap:
-				last = now
-				yield frame
+	def start(self):
+		from napari.qt.threading import thread_worker
 
-	def show_frame(frame):
-		layer.data = frame
-		stats["shown_n"] += 1
+		## Kept so it can be closed: napari abandons a stopped worker's generator,
+		## and closing it is what runs frames()' cleanup (the camera stops).
+		self._frames = self.cam.frames()
 
-	worker = stream()
-	worker.yielded.connect(show_frame)
-	worker.start()
+		@thread_worker
+		def stream():
+			last = 0.0
+			for frame, meta in self._frames:
+				self.stats["cam_n"] += 1
+				if time.monotonic() - last >= 1.0 / self.max_fps:
+					last = time.monotonic()
+					yield frame
 
-	dock = _controls(cam, viewer, stats)
-	viewer.window.add_dock_widget(dock, area="right", name="camera")
+		self.worker = stream()
+		self.worker.yielded.connect(self.show_frame)
+		self.worker.start()
 
-	def _stop(*_):
-		dock._timer.stop()
-		cam.stop()
-		worker.quit()
-	viewer.window._qt_window.destroyed.connect(_stop)
-	viewer._trappy_stop = _stop
-	viewer._trappy_stats = stats
-	return viewer, worker
+	def show_frame(self, frame):
+		self.layer.data = frame
+		self.stats["shown_n"] += 1
+
+	def pause_for(self, fn):
+		"""Stop the stream, run fn() once the camera is free, then resume.
+		Needed because a driver's read() actions start and stop the camera."""
+		def run_then_resume():
+			self._frames.close()
+			try:
+				fn()
+			finally:
+				self.start()
+		self.worker.finished.connect(run_then_resume)
+		self.cam.stop()
+		self.worker.quit()
+
+	def snap_to_file(self, label):
+		"""Snap through cam.read("img") when an experiment is open (so it is logged
+		like a scripted capture), otherwise straight to a file."""
+		from expframework.experiment import Experiment
+		name = time.strftime("snap_%Y%m%d_%H%M%S.png")
+
+		def capture():
+			if Experiment.current is not None:
+				ok = self.cam.read("img", name)
+				label.value = f"{name} ({'ok' if ok else 'failed'}, logged)"
+			else:
+				self.cam.actions["img"](name)
+				label.value = os.path.abspath(name)
+		label.value = "capturing..."
+		self.pause_for(capture)
+
+	def fps(self):
+		dt = time.monotonic() - self.stats["t0"]
+		return self.stats["cam_n"] / dt, self.stats["shown_n"] / dt
+
+	def close(self, *_):
+		"""Stop the stream and wait for it to end, so the camera is free afterwards."""
+		self.dock._timer.stop()
+		self.cam.stop()
+		if self.worker is not None:
+			self.worker.quit()
+			self.worker.await_workers(msecs=5000)
+			self._frames.close()
 
 
-def _controls(cam, viewer, stats):
-	"""Snap button and frame-rate readout. Snap goes through cam.read() when an
-	experiment is open, so it is logged like a scripted capture."""
+def _OnClose(fn):
+	"""A Qt event filter that calls fn() when its window is closed."""
+	from qtpy.QtCore import QEvent, QObject
+
+	class OnClose(QObject):
+		def eventFilter(self, obj, event):
+			if event.type() == QEvent.Type.Close:
+				fn()
+			return False
+	return OnClose()
+
+
+def _controls(live):
+	"""Frame-rate readout and a Snap button."""
 	from magicgui.widgets import Container, Label, PushButton
 	from qtpy.QtCore import QTimer
 
 	rate = Label(value="camera – fps | screen – fps")
 	snapped = Label(value="")
 	snap = PushButton(text="Snap")
-
-	def on_snap():
-		name = time.strftime("snap_%Y%m%d_%H%M%S.png")
-		try:
-			from expframework.experiment import Experiment
-			exp = Experiment.current
-		except Exception:
-			exp = None
-		if exp is not None:
-			ok = cam.read("img", name)
-			snapped.value = f"{name} ({'ok' if ok else 'failed'}, logged)"
-		else:
-			cam.actions["img"](name)
-			snapped.value = f"{os.path.abspath(name)}"
-	snap.changed.connect(on_snap)
+	snap.changed.connect(lambda: live.snap_to_file(snapped))
 
 	last = {"t": time.monotonic(), "cam": 0, "shown": 0}
 	def tick():
-		now = time.monotonic()
+		now, st = time.monotonic(), live.stats
 		dt = now - last["t"]
-		rate.value = (f"camera {(stats['cam_n'] - last['cam']) / dt:4.1f} fps | "
-					  f"screen {(stats['shown_n'] - last['shown']) / dt:4.1f} fps")
-		last.update(t=now, cam=stats["cam_n"], shown=stats["shown_n"])
+		rate.value = (f"camera {(st['cam_n'] - last['cam']) / dt:4.1f} fps | "
+					  f"screen {(st['shown_n'] - last['shown']) / dt:4.1f} fps")
+		last.update(t=now, cam=st["cam_n"], shown=st["shown_n"])
 	timer = QTimer()
 	timer.timeout.connect(tick)
 	timer.start(1000)
@@ -104,16 +145,65 @@ def _controls(cam, viewer, stats):
 	return box
 
 
-def show(cam, tsec=0, max_fps=15):
-	"""Blocking live window; closes after tsec seconds (0 = when closed by hand)."""
+def live(cam, viewer=None, max_fps=15):
+	"""Non-blocking: add a live view to `viewer` (a new one if None). Needs a running Qt loop."""
+	import napari
+	viewer = viewer or napari.Viewer(title=f"Trappy-Scopes live: {cam!r}")
+	return viewer, LiveView(cam, viewer, max_fps=max_fps)
+
+
+def show(cam, tsec=0, max_fps=15, screenshot=None):
+	"""Blocking live window. Closes after tsec seconds (0 = when closed by hand),
+	saving a screenshot first if `screenshot` is a filename. Returns (camera fps, screen fps)."""
 	import napari
 	from qtpy.QtCore import QTimer
 
-	viewer, worker = live(cam, max_fps=max_fps)
+	viewer, view = live(cam, max_fps=max_fps)
+	result = {}
+
+	def finish():
+		result["fps"] = view.fps()
+		if screenshot:
+			viewer.screenshot(screenshot, canvas_only=False)
+		viewer.close()
 	if tsec:
-		QTimer.singleShot(int(tsec * 1000), viewer.close)
+		QTimer.singleShot(int(tsec * 1000), finish)
 	try:
 		napari.run()
 	finally:
-		viewer._trappy_stop()
-	return viewer
+		view.close()
+	return result.get("fps", view.fps())
+
+
+def camera_from(kind=None, kwargs=None):
+	"""Build a camera from a class path, or from devices.cam in trappyconfig.yaml."""
+	from importlib import import_module
+	args = []
+	if kind is None:
+		from core.permaconfig.config import TrappyConfig
+		cam_cfg = TrappyConfig()["devices"]["cam"].get()
+		kind, args, kwargs = cam_cfg["kind"], cam_cfg.get("args", []), {**cam_cfg.get("kwargs", {}), **(kwargs or {})}
+	module, cls = kind.rsplit(".", 1)
+	return getattr(import_module(module), cls)(*args, **(kwargs or {}))
+
+
+if __name__ == "__main__":
+	import argparse
+	import json
+
+	p = argparse.ArgumentParser(description="napari live view of a Trappy-Scopes camera")
+	p.add_argument("--kind", help="camera class (default: devices.cam in trappyconfig.yaml)")
+	p.add_argument("--kwargs", type=json.loads, help='camera kwargs as JSON, e.g. \'{"source": 0}\'')
+	p.add_argument("--tsec", type=float, default=0, help="close after this many seconds (0: stay open)")
+	p.add_argument("--screenshot", help="save a screenshot of the window here before closing (needs --tsec)")
+	p.add_argument("--max-fps", type=float, default=15, help="screen refresh cap")
+	a = p.parse_args()
+
+	cam = camera_from(a.kind, a.kwargs)
+	print(f"camera: {cam!r}")
+	try:
+		cam_fps, screen_fps = show(cam, tsec=a.tsec, max_fps=a.max_fps, screenshot=a.screenshot)
+		print(f"RESULT camera {cam_fps:.1f} fps, screen {screen_fps:.1f} fps"
+			  + (f", screenshot {os.path.abspath(a.screenshot)}" if a.screenshot else ""))
+	finally:
+		cam.close()

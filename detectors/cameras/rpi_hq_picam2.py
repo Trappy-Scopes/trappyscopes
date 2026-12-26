@@ -446,6 +446,48 @@ class Camera(AbstractCamera):
             self.cam.stop_preview()
             gc.collect()
 
+    ### ----------------------------- LIVE VIEW (frame level) -----------------------------------------
+    ## Used by gui/napari_live.py through snap() / frames() / stop() (abstractcamera.py).
+    ## The camera stays started while a live view runs. The read() actions start
+    ## and stop the camera themselves, so a GUI pauses its live view around them.
+
+    live_size = (760, 760)   ## the small grey "lores" stream that goes to the screen
+
+    def _grab(self):
+        """One live-view frame: the grey (Y) plane of the lores stream."""
+        if not self.cam.started:
+            self.__start_live__()
+        frame = self.cam.capture_array("lores")
+        w, h = self.cam.camera_config["lores"]["size"]
+        return frame[:h, :w]
+
+    def __start_live__(self):
+        """The recording configuration (same main stream and controls) plus lores."""
+        if not self.cam.is_open:
+            self.open()
+        main = {"size": self.config["main"]["size"], "format": self.config["main"]["format"]}
+        live = self.cam.create_video_configuration(main=main, lores={"size": self.live_size},
+                                                   controls=self.controls, buffer_count=4, queue=False)
+        self.cam.configure(live)
+        self.cam.start()
+
+    def _end_stream(self):
+        """Stop the camera and put the recording configuration back for read()."""
+        if self.cam.started:
+            self.cam.stop()
+        self.configure()
+
+    def set(self, **controls):
+        """
+        Change camera controls, e.g. set(ExposureTime=10000, AnalogueGain=2.0).
+        Applied at once if the camera is running (a live view), and kept for
+        every later capture.
+        """
+        self.controls.update(controls)
+        self.config["controls"].update(controls)
+        if self.cam.started:
+            self.cam.set_controls(controls)
+
     ### ----------------------------- ACTION IMPLEMENTATIONS ---------------------------------------------
     def __image__(self, filename, *args, tsec=3, show_preview=False, **kwargs):
         """
