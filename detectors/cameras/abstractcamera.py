@@ -64,6 +64,57 @@ class Camera(Detector):
 		"""Create preview without writing to file."""
 		pass
 
+	## ----- Frame level --------------------------------------------------------
+	## One small layer under the read() actions, shared by scripts, the CLI and
+	## GUIs: a GUI is just another caller of snap() and frames(), not a second
+	## API. A driver implements _grab() (and may override frames() with a real
+	## stream); the actions that write files are built on the same two calls.
+
+	_streaming = False
+	_latest = None
+
+	def _grab(self):
+		"""Driver hook: capture and return one new frame."""
+		raise NotImplementedError(f"{type(self).__name__} has no frame-level access yet")
+
+	def snap(self):
+		"""
+		Return one frame as a numpy array (mono: 2-D, colour: H x W x 3 RGB).
+		While frames() is running (a live view), returns a copy of the newest
+		streamed frame instead of competing with the stream for the camera.
+		"""
+		if self._streaming and self._latest is not None:
+			return self._latest.copy()
+		return self._grab()
+
+	def frames(self, tsec=None, n=None):
+		"""
+		Yield (frame, meta) until `tsec` seconds or `n` frames have passed, stop()
+		is called (from any thread), or the caller closes the generator.
+		meta holds at least "index" and "t_ns" (time.time_ns() at capture).
+		"""
+		import time
+		self._streaming = True
+		t0 = time.monotonic()
+		i = 0
+		try:
+			while self._streaming:
+				if n is not None and i >= n:
+					break
+				if tsec is not None and time.monotonic() - t0 >= tsec:
+					break
+				frame = self._grab()
+				self._latest = frame
+				yield frame, {"index": i, "t_ns": time.time_ns()}
+				i += 1
+		finally:
+			self._streaming = False
+			self._latest = None
+
+	def stop(self):
+		"""End a running frames() loop (safe to call from another thread)."""
+		self._streaming = False
+
 	def read(self, action, filename, tsec=1,
 				no_iterations=1, itr_delay_s=0, **kwargs):
 		"""
