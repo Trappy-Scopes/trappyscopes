@@ -22,6 +22,10 @@ From a shell (test tool; the camera comes from trappyconfig.yaml's devices.cam):
 import os
 import time
 
+## On a Pi the venv also sees apt's PyQt5 (picamera2's own preview uses it),
+## and qtpy would pick it first. napari 0.10 needs Qt6.
+os.environ.setdefault("QT_API", "pyqt6")
+
 
 class LiveView:
 	"""A live image layer in a napari viewer, fed by cam.frames() in a worker thread."""
