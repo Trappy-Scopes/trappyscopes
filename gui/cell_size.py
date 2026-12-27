@@ -240,8 +240,9 @@ def sort_out(cells, cell_um):
 
 
 def same_place(a, b):
-	"""True if two pictures show the same cells."""
-	return np.corrcoef(_flat(a).ravel(), _flat(b).ravel())[0, 1] > 0.5
+	"""True if two pictures show the same cells. Every 4th pixel is enough; different
+	places gave at most 0.18, the same one moved by 3 pixels 0.26 or more."""
+	return np.corrcoef(_flat(a[::4, ::4]).ravel(), _flat(b[::4, ::4]).ravel())[0, 1] > 0.25
 
 
 def _dark_spots(img, zoom):
