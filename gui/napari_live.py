@@ -50,6 +50,7 @@ class LiveView:
 		self._on_close = _OnClose(self.close)    ## napari has no close signal: catch Qt's Close event
 		viewer.window._qt_window.installEventFilter(self._on_close)
 		self.worker = None
+		self.closed = False
 		self.start()
 
 	def start(self):
@@ -111,6 +112,7 @@ class LiveView:
 
 	def close(self, *_):
 		"""Stop the stream and wait for it to end, so the camera is free afterwards."""
+		self.closed = True
 		self.dock._timer.stop()
 		self.cam.stop()
 		if self.worker is not None:

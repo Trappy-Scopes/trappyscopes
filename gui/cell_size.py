@@ -7,7 +7,7 @@ distribution of their sizes. One narrow peak suggests a synchronised culture.
 
 1. scale_from_grid(img)      um per pixel, from the lines of a Neubauer improved
                              hemocytometer (50 um and 250 um squares)
-2. find_cells(img, um_px)    outlines dark cells: a label image and their areas
+2. find_cells(img, um_px)    outlines the cells with Cellpose: a label image and areas
 3. summary(areas)            mean radius, polydispersity, number of peaks
 
 add_panel(live_view) puts all of it in a live view window; the start-up script
@@ -18,6 +18,12 @@ live view and for full-resolution pictures taken with the same objective.
 
 AI Generated (Claude, Anthropic), 2026-12-27.
 """
+import os
+import subprocess
+import sys
+import tempfile
+import threading
+
 import numpy as np
 
 FINE_UM, COARSE_UM = 50, 250                       # Neubauer improved line spacings
@@ -107,61 +113,109 @@ def nearest_objective(magnification):
 
 ## ------------------------------- 2. cells -------------------------------
 
-def find_cells(img, um_px, r_min=2.0, r_max=9.0):
+def find_cells(img, um_px, most=100, cell_um=7.6):
 	"""
-	Outline the dark, in-focus cells. Returns (labels, areas in um2).
+	Outline the cells with Cellpose (model cyto3). Returns (labels, areas in um2).
 
-	r_min, r_max: accepted cell radius in um; dust and clumps fall outside.
-	Blurred cells, and cells that touch the image edge, a grid line or each other
-	without separating into round shapes, are left out rather than guessed.
+	Cellpose is slow without a GPU, and most of an image is empty. So a quick search
+	for dark spots says where cells may be, and Cellpose gets one small piece of the
+	image around each: ~1.5 s per cell on a Raspberry Pi 4, whatever the field.
+
+	most: at most this many spots are outlined, picked at random.
+	cell_um: rough cell diameter. Cellpose was trained on cells 30 pixels wide, so
+	the image is enlarged (or reduced) until the cells are.
 	"""
 	from scipy import ndimage as ndi
-	from skimage import measure, morphology, segmentation
+	from skimage import feature
 
-	## Enlarge coarse images to ~0.5 um per pixel, so outlines are not blocky.
-	zoom = int(np.clip(round(um_px / 0.5), 1, 4))
-	px = um_px / zoom
-	dark = -ndi.zoom(_flat(img), zoom, order=3, grid_mode=True, mode="nearest")
-	dark = ndi.gaussian_filter(dark, 0.3 / px)
-	rim = morphology.disk(max(1, round(0.8 / px)))     # closes gaps in a cell's dark rim
+	## Even out the background and cut off the bright grid lines.
+	flat = _flat(img)
+	noise = 1.48 * np.median(np.abs(flat - np.median(flat)))
+	flat = np.minimum(flat, 4 * noise)
 
-	def solid(mask):
-		return ndi.binary_fill_holes(ndi.binary_closing(mask, rim))
+	zoom = 30 * um_px / cell_um
+	spots = feature.peak_local_max(ndi.gaussian_filter(-flat, 6 / zoom), min_distance=max(1, round(12 / zoom)),
+								   threshold_abs=5 * noise, exclude_border=False)
+	spots = np.random.default_rng(0).permutation(spots)[:most]
 
-	## Everything clearly darker than the background, one label per cell or clump.
-	noise = 1.48 * np.median(np.abs(dark - np.median(dark)))
-	clumps = measure.label(solid(dark > 5 * noise))
-	if clumps.max() == 0:
-		return np.zeros(img.shape, int), np.array([])
+	## One piece per spot: steps[i] is how far its row or column i is from the spot.
+	steps = (np.arange(PIECE) - PIECE // 2) / zoom
+	smooth = ndi.spline_filter(ndi.gaussian_filter(flat, 0.5 / zoom) if zoom < 1 else flat)
+	pieces = [ndi.map_coordinates(smooth, np.meshgrid(y + steps, x + steps, indexing="ij"), prefilter=False, mode="reflect")
+			  for y, x in spots]
 
-	## Outline each one where it is half as dark as its own rim.
-	depth = np.zeros(clumps.max() + 1)
-	for c in measure.regionprops(clumps, intensity_image=dark):
-		depth[c.label] = np.percentile(c.image_intensity[c.image], 85)
-	mask = solid(dark > np.where(clumps > 0, depth[clumps] / 2, np.inf))
+	## Draw the cell in the middle of each piece in the image, which gets a frame of
+	## -1 so that pieces can stick out over its edge.
+	reach = int(steps[-1])
+	labels = np.pad(np.zeros(img.shape, int), reach, constant_values=-1)
+	to_piece = (np.arange(-reach, reach + 1) * zoom + PIECE // 2).round().astype(int)
+	areas = []
+	centre = slice(PIECE // 2 - 6, PIECE // 2 + 7)
+	for (y, x), piece, found in zip(spots, pieces, _cellpose(pieces)):
+		middle = found[centre, centre]
+		if not middle.any():
+			continue
+		cell = found == np.bincount(middle[middle > 0]).argmax()
+		window = labels[y:y + 2 * reach + 1, x:x + 2 * reach + 1]
+		drawn = cell[np.ix_(to_piece, to_piece)]
+		cut_off = (window[drawn] < 0).any()
+		drawn_before = (window[drawn] > 0).mean() > 0.3 if drawn.any() else True
+		empty = piece[cell].mean() > -3 * noise     # Cellpose outlines bits of background too
+		if not (cut_off or drawn_before or empty):
+			areas.append(cell.sum() * (um_px / zoom)**2)
+			window[drawn] = len(areas)
+	return labels[reach:-reach, reach:-reach], np.array(areas)
 
-	## Split touching cells at their necks.
-	distance = ndi.gaussian_filter(ndi.distance_transform_edt(mask), 0.3 / px)
-	centres = measure.label(morphology.h_maxima(distance, 0.4 / px))
-	labels = segmentation.clear_border(segmentation.watershed(-distance, centres, mask=mask))
 
-	## Keep round cells of a plausible size, then drop pale or blurred ones: their
-	## edge is much less steep than that of the typical cell.
-	steepness = ndi.gaussian_gradient_magnitude(dark, 0.3 / px)
-	round_cells = [c for c in measure.regionprops(labels, intensity_image=steepness)
-				   if r_min <= np.sqrt(c.area / np.pi) * px <= r_max
-				   and c.solidity > 0.87 and c.eccentricity < 0.8]
-	if not round_cells:
-		return np.zeros(img.shape, int), np.array([])
-	edge = {c.label: np.percentile(c.image_intensity[c.image], 75) for c in round_cells}
-	sharp = np.median(list(edge.values()))
-	cells = [c for c in round_cells if edge[c.label] > 0.4 * sharp]
+PIECE = 128          # pixels; a cell is ~30 wide in it
+_running = []        # the Cellpose programs at work
+_stop = threading.Event()      # set when the window closes
 
-	## Cells are convex: a notch is an unclosed bit of rim, so fill it.
-	outlined = np.zeros(mask.shape, int)
-	for c in cells:
-		outlined[c.slice][c.image_convex] = c.label
-	return outlined[::zoom, ::zoom], np.array([c.area_convex * px**2 for c in cells])
+
+def _cellpose(pieces, workers=2):
+	"""
+	Labels for each piece. Cellpose runs as separate programs at low priority, which
+	share the pieces: faster than one with more threads, and the live view stays smooth.
+	"""
+	with tempfile.TemporaryDirectory() as folder:
+		shares = [pieces[i::workers] for i in range(workers)]
+		for i, share in enumerate(shares):
+			np.save(f"{folder}/{i}.npy", np.array(share, np.float32))
+		_running[:] = [subprocess.Popen(["nice", "-n", "10", sys.executable, "-W", "ignore", __file__, f"{folder}/{i}.npy"],
+										stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+					   for i, share in enumerate(shares) if share]
+		if _stop.is_set():
+			_stop_cellpose()
+		errors = [p.communicate()[1] for p in _running]
+		for program, error in zip(_running, errors):
+			if _stop.is_set():
+				return [np.zeros((PIECE, PIECE), int)] * len(pieces)
+			if program.returncode:
+				raise RuntimeError("Cellpose failed: " + error.strip().splitlines()[-1])
+		labels = [None] * len(pieces)
+		for i, share in enumerate(shares):
+			if share:
+				labels[i::workers] = np.load(f"{folder}/{i}.npy")
+		return labels
+
+
+def _stop_cellpose():
+	_stop.set()
+	for program in _running:
+		if program.poll() is None:
+			program.terminate()
+
+
+def _outline_file(path):
+	"""What each of those programs does: replace the pieces in the file by their labels."""
+	import torch
+	from cellpose import core, models
+	torch.set_num_threads(1)
+	pieces = np.load(path)
+	low, high = np.percentile(pieces, [1, 99], axis=(1, 2), keepdims=True)
+	model = models.CellposeModel(gpu=core.use_gpu(), model_type="cyto3")
+	labels = model.eval(list((pieces - low) / (high - low)), diameter=30, channels=[0, 0], normalize=False)[0]
+	np.save(path, np.array(labels, int))
 
 
 ## ------------------------------- 3. distribution -------------------------------
@@ -197,49 +251,61 @@ class CellSizePanel:
 	save the distribution. The analysis runs in a thread, so the live view goes on."""
 
 	def __init__(self, live):
-		from magicgui.widgets import Container, FloatSpinBox, Label, PushButton, create_widget
+		from magicgui.widgets import Container, FloatSpinBox, Label, PushButton, SpinBox, create_widget
 		from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
 		from matplotlib.figure import Figure
 		from napari.layers import Image
 
+		from gui.napari_live import _OnClose
+
 		self.live, self.viewer = live, live.viewer
+		_stop.clear()
 		self.fields = []                       # one array of cell areas (um2) per measured image
 
 		self.image = create_widget(annotation=Image, label="image")
 		self.width = FloatSpinBox(label="field width (um)", value=0, min=0, max=100000, step=1)
-		self.r_min = FloatSpinBox(label="radius from (um)", value=2, min=0.5, max=50, step=0.5)
-		self.r_max = FloatSpinBox(label="radius to (um)", value=9, min=1, max=100, step=0.5)
-		self.text = Label(value="1. Focus on the hemocytometer grid\n   and read the scale.")
+		self.most = SpinBox(label="cells to measure", value=100, min=10, max=5000, step=50)
+		self.text = Label(value="Focus on the hemocytometer grid, then 1.")
 		self.buttons = {}
-		for name, action in (("1. Read scale from grid", self.read_scale), ("2. Measure cells (adds up)", self.measure),
-							 ("Back to live view", self.back_to_live), ("Clear cells", self.clear), ("Save", self.save)):
+		for name, action in (("1. Read scale from grid", self.read_scale), ("2. Measure cells", self.measure),
+							 ("Live", self.back_to_live), ("Clear", self.clear), ("Save", self.save)):
 			self.buttons[name] = PushButton(text=name)
 			self.buttons[name].changed.connect(action)
 
-		read, measure, *rest = self.buttons.values()
-		self.box = Container(widgets=[self.image, read, self.width, self.r_min, self.r_max, measure, *rest, self.text])
-		self.figure = Figure(figsize=(3, 4), layout="constrained")
+		read, measure, *small = self.buttons.values()
+		row = Container(widgets=small, layout="horizontal", labels=False)
+		self.box = Container(widgets=[self.image, self.width, read, self.most, measure, row, self.text])
+		self.figure = Figure(figsize=(3, 2.5), layout="constrained")
 		self.canvas = FigureCanvasQTAgg(self.figure)
-		self.canvas.setMinimumHeight(330)
+		self.canvas.setMinimumHeight(260)
 		self.box.native.layout().addWidget(self.canvas)
 		self.viewer.window.add_dock_widget(self.box, area="right", name="cell size")
 		self.image.reset_choices()
 		self.image.value = live.layer
+		self._on_close = _OnClose(_stop_cellpose)
+		self.viewer.window._qt_window.installEventFilter(self._on_close)
 
 	def _run(self, analyse, show, message):
-		"""analyse() in a thread, then show(its result); errors go to the text line."""
+		"""analyse() in a thread, then show(its result); errors go to the text line.
+		Nothing is shown if the window was closed in the meantime."""
 		from superqt.utils import thread_worker
 
+		def done(result):
+			if not self.live.closed:
+				show(result)
 		def finished():
+			if self.live.closed:
+				return
 			for b in self.buttons.values():
 				b.enabled = True
 		def failed(error):
-			self.text.value = str(error)
+			if not self.live.closed:
+				self.text.value = str(error)
 		for b in self.buttons.values():
 			b.enabled = False
 		self.text.value = message
 		self.worker = thread_worker(analyse)()
-		self.worker.returned.connect(show)
+		self.worker.returned.connect(done)
 		self.worker.errored.connect(failed)
 		self.worker.finished.connect(finished)
 		self.worker.start()
@@ -259,10 +325,9 @@ class CellSizePanel:
 
 		def show(result):
 			self.width.value, sensor = round(result[0], 1), result[1]
-			self.text.value = f"{result[0] / frame.shape[1]:.3f} um per pixel"
+			self.text.value = f"{result[0] / frame.shape[1]:.2f} um per pixel"
 			if sensor:
-				magnification = sensor / result[0]
-				self.text.value += f"\nmagnification {magnification:.1f}x: {nearest_objective(magnification)}x objective"
+				self.text.value += f", {nearest_objective(sensor / result[0])}x objective ({sensor / result[0]:.1f}x)"
 		self._run(analyse, show, "Reading the grid...")
 
 	def measure(self):
@@ -281,7 +346,7 @@ class CellSizePanel:
 			self.viewer.add_labels(labels, name="cells").contour = 1
 			self.fields.append(areas)
 			self.show_distribution(um_px)
-		self._run(lambda: find_cells(frame, um_px, self.r_min.value, self.r_max.value), show, "Finding cells...")
+		self._run(lambda: find_cells(frame, um_px, self.most.value), show, "Cellpose is outlining the cells...")
 
 	def show_distribution(self, um_px=None):
 		areas = np.concatenate(self.fields) if self.fields else np.array([])
@@ -291,17 +356,15 @@ class CellSizePanel:
 			self.canvas.draw_idle()
 			return
 		s = summary(areas)
-		peaks = "50 cells needed to count peaks" if s["peaks"] is None else f"{s['peaks']} peak{'s' * (s['peaks'] != 1)} in the area distribution"
-		self.text.value = (f"{s['n']} cells in {len(self.fields)} image{'s' * (len(self.fields) != 1)}\n"
-						   f"radius {s['mean_radius']:.2f} \u00b1 {s['sem']:.2f} um (mean \u00b1 sem)\n"
-						   f"polydispersity {s['polydispersity']:.0%} (small: < 15 %)\n{peaks}")
+		peaks = "count 50+ for peaks" if s["peaks"] is None else f"{s['peaks']} peak{'s' * (s['peaks'] != 1)}"
+		self.text.value = (f"{s['n']} cells, {peaks}\n"
+						   f"radius {s['mean_radius']:.1f} um, spread {s['polydispersity']:.0%} (narrow: < 15 %)")
 		if um_px and s["mean_radius"] / um_px < 4:
-			self.text.value += "\nCells are < 4 pixels in radius:\nuse a stronger objective."
-		for i, (values, label) in enumerate(((areas, "cell area (um\u00b2)"), (radii(areas), "cell radius (um)"))):
-			ax = self.figure.add_subplot(2, 1, i + 1)
-			ax.hist(values, bins="auto", color="#5ec9b3")
-			ax.set_xlabel(label)
-			ax.set_ylabel("cells")
+			self.text.value += "\nCells are only a few pixels wide: use a stronger objective."
+		ax = self.figure.add_subplot()
+		ax.hist(areas, bins="auto", color="#5ec9b3")
+		ax.set_xlabel("cell area (um\u00b2)")
+		ax.set_ylabel("cells")
 		self.canvas.draw_idle()
 
 	def back_to_live(self):
@@ -333,3 +396,7 @@ class CellSizePanel:
 
 def add_panel(live):
 	return CellSizePanel(live)
+
+
+if __name__ == "__main__":
+	_outline_file(sys.argv[1])

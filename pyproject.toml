@@ -63,7 +63,7 @@ raspberrypi = ["picamera2==0.3.31"]
 AlliedVisionCamera = ["vmbpy==1.2.3"]
 # The napari GUI (gui/napari_live.py): the same lock as
 # hardware-profiles/napari/requirements.txt, which explains the PyQt6 pin.
-napari = ["napari==0.10.1", "PyQt6==6.7.1", "PyQt6-Qt6==6.7.3"]
+napari = ["napari==0.10.1", "PyQt6==6.7.1", "PyQt6-Qt6==6.7.3", "cellpose==3.1.1.2"]
 
 [project.scripts]
 trappyscope = "launcher:main"
