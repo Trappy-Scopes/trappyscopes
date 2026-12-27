@@ -9,7 +9,10 @@ distribution of their sizes. One narrow peak suggests a synchronised culture.
                              hemocytometer (50 um and 250 um squares)
 2. find_cells(img, um_px)    outlines the cells with Cellpose: a label image and areas;
                              outline_cells() does several images at once
-3. summary(areas)            mean radius, polydispersity, number of peaks
+3. summary(cells)            mean radius, polydispersity, number of peaks
+4. save(...)                 table, plot and pictures; into the open experiment, if any
+
+measure_files(files, field_um) does 2 to 4 on saved pictures, from the CLI.
 
 add_panel(live_view) puts all of it in a live view window; the start-up script
 scripts/external/cell_size_startup.py switches it on.
@@ -119,7 +122,7 @@ def find_cells(img, um_px, most=100, cell_um=11):
 	labels, cells = np.zeros((1, *img.shape), int), []
 	for labels, cells, done, total in outline_cells([img], um_px, most, cell_um):
 		pass
-	good = [c for c in cells if not wrong(c, cells, cell_um)]
+	good, _ = sort_out(cells, cell_um)
 	return np.where(np.isin(labels[0], [c["label"] for c in good]), labels[0], 0), np.array([c["area"] for c in good])
 
 
@@ -205,6 +208,12 @@ def wrong(cell, cells, cell_um):
 	return ""
 
 
+def sort_out(cells, cell_um):
+	"""(the good cells, {label: what is wrong with it} of the others)"""
+	reasons = {c["label"]: wrong(c, cells, cell_um) for c in cells}
+	return [c for c in cells if not reasons[c["label"]]], {label: why for label, why in reasons.items() if why}
+
+
 def same_place(a, b):
 	"""True if two pictures show the same cells."""
 	return np.corrcoef(_flat(a).ravel(), _flat(b).ravel())[0, 1] > 0.5
@@ -213,7 +222,7 @@ def same_place(a, b):
 def _dark_spots(img, zoom):
 	"""The quick search: (image with an even background and no bright lines, its
 	noise, the dark spots in it as rows of y, x)."""
-	from scipy.ndimage import gaussian_filter
+	from scipy.ndimage import gaussian_filter, gaussian_gradient_magnitude, maximum_filter
 	from skimage.feature import peak_local_max
 	flat = _flat(img)
 	noise = 1.48 * np.median(np.abs(flat - np.median(flat)))
@@ -224,10 +233,14 @@ def _dark_spots(img, zoom):
 		## Drop faint smudges: cells are at least half as dark as the darkest spots.
 		dark = darkness[tuple(spots.T)]
 		spots = spots[dark > np.percentile(dark, 90) / 2]
+		## And blurred ones, which wrong() would leave out later anyway.
+		edges = maximum_filter(gaussian_gradient_magnitude(flat, 1.5 / zoom), size=2 * round(20 / zoom) + 1)
+		sharp = edges[tuple(spots.T)]
+		spots = spots[sharp > 0.4 * np.percentile(sharp, 90)]
 	return flat, noise, spots
 
 
-PIECE = 128          # pixels; a cell is ~30 wide in it
+PIECE = 96           # pixels; a cell is ~30 wide in it. Smaller is faster, but 64 loses cells
 _running = []        # the Cellpose programs at work
 _stop = threading.Event()      # set when the window closes
 
@@ -289,23 +302,111 @@ def radii(areas):
 	return np.sqrt(np.asarray(areas) / np.pi)
 
 
-def summary(areas):
-	"""{n, mean_radius, sem, polydispersity, peaks} of the cell radii.
+def summary(cells):
+	"""{n, mean_radius, sem, polydispersity, peaks} of the cell radii: half the
+	shorter axis of each cell's ellipse, in um.
 
 	polydispersity: sd / mean; the protocol calls < 15 % small.
-	peaks: number of clear maxima of the smoothed distribution of log(area), those
+	peaks: number of clear maxima of the smoothed distribution of log(radius), those
 	rising above 15 % of the highest; None below 50 cells, where it means nothing.
 	"""
 	from scipy.signal import find_peaks
 	from scipy.stats import gaussian_kde
-	r = radii(areas)
+	r = np.array([c["width"] / 2 for c in cells])
 	out = {"n": len(r), "mean_radius": r.mean(), "sem": r.std(ddof=1) / np.sqrt(len(r)),
 		   "polydispersity": r.std(ddof=1) / r.mean(), "peaks": None}
 	if len(r) >= 50:
-		x = np.log(areas)
-		density = gaussian_kde(x)(np.linspace(x.min() - 0.5, x.max() + 0.5, 400))
+		x = np.log(r)
+		density = gaussian_kde(x)(np.linspace(x.min() - 0.25, x.max() + 0.25, 400))
 		out["peaks"] = len(find_peaks(density, prominence=0.15 * density.max())[0])
 	return out
+
+
+def describe(cells, left_out):
+	"""The result in words."""
+	if len(cells) < 2:
+		text = f"{len(cells)} cells found."
+	else:
+		s = summary(cells)
+		peaks = "count 50+ for peaks" if s["peaks"] is None else f"{s['peaks']} peak{'s' * (s['peaks'] != 1)}"
+		text = (f"{s['n']} cells, {peaks}\n"
+				f"radius {s['mean_radius']:.1f} um, spread {s['polydispersity']:.0%} (narrow: < 15 %)")
+	if left_out:
+		reasons = list(left_out.values())
+		text += "\nleft out (red): " + ", ".join(f"{reasons.count(r)} {r}" for r in ("size", "shape", "out of focus") if r in reasons)
+	return text
+
+
+def plot(figure, cells):
+	"""Histograms of the area and of the radius (half the shorter axis)."""
+	figure.clear()
+	if len(cells) < 2:
+		return
+	for ax, values, label in zip(figure.subplots(2, 1), ([c["area"] for c in cells], [c["width"] / 2 for c in cells]),
+								 ("cell area (um\u00b2)", "cell radius (um), half the shorter axis")):
+		ax.hist(values, bins="auto", color="#5ec9b3")
+		ax.set_xlabel(label)
+		ax.set_ylabel("cells")
+
+
+## ------------------------------- 4. saving -------------------------------
+
+def save(views, cells, left_out, field_um, cell_um):
+	"""
+	Every cell to cell_sizes_<time>.csv, the plots to .png and the views to .tif.
+	With an experiment open they go in its folder, and the result becomes a row of its
+	measurement stream "cell_size"; otherwise in the current folder. Returns the csv's path.
+	"""
+	import csv
+	import time
+	from matplotlib.figure import Figure
+	from skimage import io
+	from expframework.experiment import Experiment
+	exp, name = Experiment.current, time.strftime("cell_sizes_%Y%m%d_%H%M%S")
+
+	def path(ending):
+		return exp.newfile(name + ending, attribs={}) if exp else os.path.abspath(name + ending)
+
+	table_file = path(".csv")
+	with open(table_file, "w", newline="") as f:
+		table = csv.writer(f)
+		table.writerow(["view", "area_um2", "radius_um", "length_um", "width_um", "field_width_um"])
+		for c in cells:
+			sizes = (c["area"], c["width"] / 2, c["length"], c["width"])
+			table.writerow([c["view"] + 1, *(round(float(size), 3) for size in sizes), field_um])
+	io.imsave(path(".tif"), np.array(views), check_contrast=False)
+	figure = Figure(figsize=(5, 6), layout="constrained")
+	plot(figure, cells)
+	figure.savefig(path(".png"), dpi=150)
+
+	if exp and len(cells) > 1:
+		if "cell_size" not in exp.mstreams:
+			exp.new_measurementstream("cell_size", measurements=["cells", "radius_um", "radius_spread", "area_um2", "peaks"],
+									  monitors=["views", "left_out", "field_width_um", "cell_diameter_um", "file"])
+		s = summary(cells)
+		exp.mstreams["cell_size"](cells=s["n"], radius_um=float(s["mean_radius"]), radius_spread=float(s["polydispersity"]),
+								  area_um2=float(np.mean([c["area"] for c in cells])), peaks=s["peaks"], views=len(views),
+								  left_out=len(left_out), field_width_um=float(field_um), cell_diameter_um=float(cell_um),
+								  file=os.path.basename(table_file))
+	return table_file
+
+
+def measure_files(files, field_um, most=1000, cell_um=11):
+	"""Measure saved pictures (.tif stacks of the panel, or snaps) of the same field
+	width, save the result and return the good cells."""
+	from skimage import io
+	views = []
+	for file in files:
+		picture = io.imread(os.path.expanduser(file))
+		grey = picture[..., 0] if picture.shape[-1] == 3 else picture
+		views += list(grey if grey.ndim == 3 else [grey])
+	cells = []
+	for labels, cells, done, total in outline_cells(views, field_um / views[0].shape[1], most, cell_um):
+		print(f"\rCellpose: {done} of {total} spots", end="", flush=True)
+	good, left_out = sort_out(cells, cell_um)
+	print("\n" + describe(good, left_out))
+	print("saved", save(views, good, left_out, field_um, cell_um))
+	return good
 
 
 ## ------------------------------- napari panel -------------------------------
@@ -320,7 +421,7 @@ class CellSizePanel:
 	"""
 
 	def __init__(self, live):
-		from magicgui.widgets import Container, FloatSpinBox, Label, PushButton, SpinBox
+		from magicgui.widgets import Container, FloatSpinBox, Label, LineEdit, PushButton, SpinBox
 		from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
 		from matplotlib.figure import Figure
 
@@ -330,6 +431,11 @@ class CellSizePanel:
 		_stop.clear()
 		self.views = []                        # captured pictures
 		self.cells = []                        # the good cells, see measure_shape()
+		self.left_out = {}                     # see sort_out()
+
+		self.sample = LineEdit(label="sample")
+		self.experiment = PushButton(text="New experiment")
+		self.experiment.changed.connect(self.toggle_experiment)
 
 		self.width = FloatSpinBox(label="field width (um)", value=0, min=0, max=100000, step=1)
 		self.cell_um = FloatSpinBox(label="cell diameter (um)", value=11, min=1, max=200, step=1)
@@ -337,20 +443,42 @@ class CellSizePanel:
 		self.text = Label(value="Focus on the hemocytometer grid, then 1.")
 		self.buttons = {}
 		for name, action in (("1. Read scale from grid", self.read_scale), ("2. Capture this view", self.capture),
-							 ("3. Measure cells", self.measure), ("Live", self.back_to_live), ("Clear", self.clear), ("Save", self.save)):
+							 ("3. Measure cells", self.measure), ("Live", self.back_to_live), ("Clear", self.clear), ("Save", self.save_all)):
 			self.buttons[name] = PushButton(text=name)
 			self.buttons[name].changed.connect(action)
 
 		read, capture, measure, *small = self.buttons.values()
 		row = Container(widgets=small, layout="horizontal", labels=False)
-		self.box = Container(widgets=[self.width, read, capture, self.cell_um, self.most, measure, row, self.text])
-		self.figure = Figure(figsize=(3, 2.5), layout="constrained")
+		self.box = Container(widgets=[self.sample, self.experiment, self.width, read, capture, self.cell_um, self.most, measure, row, self.text])
+		self.figure = Figure(figsize=(3, 4), layout="constrained")
 		self.canvas = FigureCanvasQTAgg(self.figure)
-		self.canvas.setMinimumHeight(260)
+		self.canvas.setMinimumHeight(380)
 		self.box.native.layout().addWidget(self.canvas)
 		self.viewer.window.add_dock_widget(self.box, area="right", name="cell size")
+		self.show_experiment()
 		self._on_close = _OnClose(_stop_cellpose)
 		self.viewer.window._qt_window.installEventFilter(self._on_close)
+
+	def toggle_experiment(self):
+		"""Start an experiment named after the sample, or close the open one. Everything
+		saved while it is open goes in its folder."""
+		from expframework.experiment import Experiment
+		if Experiment.current:
+			eid = Experiment.current.eid
+			Experiment.current.close()
+			self.text.value = f"Experiment {eid} closed."
+		else:
+			exp = Experiment.Construct(["cell", "size", *self.sample.value.replace(".", "_").split()])
+			exp.params.update(sample=self.sample.value, protocol="cell size distribution")
+			exp.logs["attribs"] = exp.attribs           # in experiment.yaml from now on, not only at close()
+			exp.__save__()
+			self.text.value = f"Experiment {exp.eid} open.\nMeasurements are saved in its folder."
+		self.show_experiment()
+
+	def show_experiment(self):
+		from expframework.experiment import Experiment
+		self.experiment.text = "Close experiment" if Experiment.current else "New experiment"
+		self.sample.enabled = not Experiment.current
 
 	def _run(self, analyse, show, message, progress=None):
 		"""analyse() in a thread, then show(its result); errors go to the text line.
@@ -364,12 +492,12 @@ class CellSizePanel:
 		def finished():
 			if self.live.closed:
 				return
-			for b in self.buttons.values():
+			for b in (*self.buttons.values(), self.experiment):
 				b.enabled = True
 		def failed(error):
 			if not self.live.closed:
 				self.text.value = str(error)
-		for b in self.buttons.values():
+		for b in (*self.buttons.values(), self.experiment):
 			b.enabled = False
 		self.text.value = message
 		self.worker = thread_worker(analyse)()
@@ -410,6 +538,7 @@ class CellSizePanel:
 
 	def measure(self):
 		"""Measure the cells in all captured views, or in the present one if there are none."""
+		from expframework.experiment import Experiment
 		from napari.utils.colormaps import DirectLabelColormap
 		if not self.width.value:
 			self.text.value = "Read the scale first, or type the field width."
@@ -437,35 +566,18 @@ class CellSizePanel:
 				outlines.data = labels
 
 		def show(cells):
-			## Turn the wrong outlines red, and leave them out.
-			reasons = [wrong(c, cells, cell_um) for c in cells]
-			red = {c["label"]: "red" for c, reason in zip(cells, reasons) if reason}
-			outlines.colormap = DirectLabelColormap(color_dict={**yellow, **red})
-			self.cells = [c for c, reason in zip(cells, reasons) if not reason]
-			self.show_distribution(um_px)
-			if red:
-				self.text.value += "\nleft out (red): " + ", ".join(f"{reasons.count(r)} {r}" for r in ("size", "shape", "out of focus") if r in reasons)
+			self.cells, self.left_out = sort_out(cells, cell_um)
+			outlines.colormap = DirectLabelColormap(color_dict={**yellow, **{label: "red" for label in self.left_out}})
+			self.show_distribution()
+			if Experiment.current:
+				self.save_all()
 
 		self._run(analyse, show, "Starting Cellpose...", progress)
 		self.buttons["Live"].enabled = True      # it goes on under the live view
 
-	def show_distribution(self, um_px=None):
-		areas = np.array([c["area"] for c in self.cells])
-		self.figure.clear()
-		if len(areas) < 2:
-			self.text.value = f"{len(areas)} cells found."
-			self.canvas.draw_idle()
-			return
-		s = summary(areas)
-		peaks = "count 50+ for peaks" if s["peaks"] is None else f"{s['peaks']} peak{'s' * (s['peaks'] != 1)}"
-		self.text.value = (f"{s['n']} cells, {peaks}\n"
-						   f"radius {s['mean_radius']:.1f} um, spread {s['polydispersity']:.0%} (narrow: < 15 %)")
-		if um_px and s["mean_radius"] / um_px < 4:
-			self.text.value += "\nCells are only a few pixels wide: use a stronger objective."
-		ax = self.figure.add_subplot()
-		ax.hist(areas, bins="auto", color="#5ec9b3")
-		ax.set_xlabel("cell area (um\u00b2)")
-		ax.set_ylabel("cells")
+	def show_distribution(self):
+		self.text.value = describe(self.cells, self.left_out)
+		plot(self.figure, self.cells)
 		self.canvas.draw_idle()
 
 	def back_to_live(self):
@@ -480,28 +592,17 @@ class CellSizePanel:
 				self.viewer.layers.remove(name)
 
 	def clear(self):
-		self.views, self.cells = [], []
+		self.views, self.cells, self.left_out = [], [], {}
 		self._remove_layers()
 		self.show_distribution()
 
-	def save(self):
-		"""Every cell to cell_sizes_<time>.csv, the plot to .png and the views to .tif, in
-		the current folder (the experiment's own, when one is open)."""
-		import csv, time
-		from skimage import io
+	def save_all(self):
 		if not self.cells:
 			self.text.value = "Nothing measured yet."
 			return
-		name = time.strftime("cell_sizes_%Y%m%d_%H%M%S")
-		with open(name + ".csv", "w", newline="") as f:
-			table = csv.writer(f)
-			table.writerow(["view", "area_um2", "radius_um", "length_um", "width_um", "field_width_um"])
-			for c in self.cells:
-				sizes = (c["area"], radii(c["area"]), c["length"], c["width"])
-				table.writerow([c["view"] + 1, *(round(size, 3) for size in sizes), self.width.value])
-		io.imsave(name + ".tif", np.array(self.views), check_contrast=False)
-		self.figure.savefig(name + ".png", dpi=150)
-		self.text.value += f"\nsaved {os.path.abspath(name)}.csv"
+		file = save(self.views, self.cells, self.left_out, self.width.value, self.cell_um.value)
+		print("saved", file)
+		self.text.value += f"\nsaved {os.path.basename(file)}"
 
 
 def add_panel(live):
