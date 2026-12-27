@@ -186,7 +186,9 @@ def show(cam, tsec=0, max_fps=15, screenshot=None, maximized=True):
 		QTimer.singleShot(int(tsec * 1000), finish)
 	try:
 		napari.run()
-	except KeyboardInterrupt:
+	except KeyboardInterrupt:   # Ctrl-C only stops Qt's loop; the window must be closed too
+		viewer.close()
+		napari.qt.get_qapp().processEvents()
 		print("Live view closed.")
 	finally:
 		view.close()
