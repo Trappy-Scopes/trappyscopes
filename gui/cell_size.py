@@ -48,8 +48,10 @@ OBJECTIVES = (4, 5, 10, 20, 32, 40, 60, 63, 100)   # what the measured magnifica
 def _flat(img):
 	"""The image minus its smooth background: cells are negative, bright lines positive."""
 	from scipy.ndimage import gaussian_filter
+	from skimage.transform import resize
 	img = img.astype(np.float32)
-	return img - gaussian_filter(img, min(img.shape) / 30)
+	small = gaussian_filter(img[::4, ::4], min(img.shape) / 30 / 4)     # so wide a blur needs only every 4th pixel
+	return img - resize(small, img.shape, order=1)
 
 
 def _tilt(flat):
@@ -547,6 +549,7 @@ class CellSizePanel:
 		from gui.napari_live import _OnClose
 
 		self.live, self.viewer = live, live.viewer
+		self.fps = live.max_fps
 		_stop.clear()
 		self.views = []                        # captured pictures
 		self.unsaved = []                      # functions that save what was made without an experiment
@@ -558,7 +561,7 @@ class CellSizePanel:
 		self.width = FloatSpinBox(label="field width (um)", value=0, min=0, max=100000, step=1)
 		self.cell_um = FloatSpinBox(label="cell diameter (um)", value=11, min=1, max=200, step=1)
 		self.most = SpinBox(label="cells, all views together", value=100, min=10, max=5000, step=50)
-		self.df = FloatSpinBox(label="dilution factor", value=1, min=1, max=10000, step=1)
+		self.df = FloatSpinBox(label="dilution factor (df)", value=1, min=1, max=10000, step=1)
 		self.text = Label(value="Focus on the hemocytometer grid, then 1.")
 		self.buttons = {}
 		for name, action in (("1. Read scale from grid", self.read_scale), ("2. Capture this view", self.capture),
@@ -634,7 +637,8 @@ class CellSizePanel:
 	def _run(self, analyse, show, message, progress=None):
 		"""analyse() in a thread, then show(its result); errors go to the text line.
 		If it is a generator, progress() gets what it yields. Nothing is shown if the
-		window was closed in the meantime."""
+		window was closed in the meantime. The live view slows down for the short jobs
+		(those without progress): drawing it takes most of a Pi's processor."""
 		from superqt.utils import thread_worker
 
 		def done(result):
@@ -643,6 +647,7 @@ class CellSizePanel:
 		def finished():
 			if self.live.closed or self.worker is not worker:      # the next job has begun
 				return
+			self.live.max_fps = self.fps
 			for b in (*self.buttons.values(), self.experiment):
 				b.enabled = True
 		def failed(error):
@@ -651,6 +656,7 @@ class CellSizePanel:
 		for b in (*self.buttons.values(), self.experiment):
 			b.enabled = False
 		self.text.value = message
+		self.live.max_fps = self.fps if progress else min(2, self.fps)
 		self.worker = worker = thread_worker(analyse)()
 		worker.returned.connect(done)
 		if progress:
