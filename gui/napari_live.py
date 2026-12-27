@@ -10,7 +10,7 @@ not queued, so the view never lags behind the camera).
 From the CLI or a script:
 
     from gui.napari_live import show
-    show(scope.cam)              # blocks until the window is closed
+    show(scope.cam)              # maximized; blocks until the window is closed (or Ctrl-C)
     show(scope.cam, tsec=20)     # closes itself after 20 s
 
 From a shell (test tool; the camera comes from trappyconfig.yaml's devices.cam):
@@ -25,6 +25,10 @@ import time
 ## On a Pi the venv also sees apt's PyQt5 (picamera2's own preview uses it),
 ## and qtpy would pick it first. napari 0.10 needs Qt6.
 os.environ.setdefault("QT_API", "pyqt6")
+
+## Pi OS's screen reader (Orca) queries every window, and Qt prints a warning
+## for each query it does not know. Hide those; other Qt warnings still show.
+os.environ.setdefault("QT_LOGGING_RULES", "qt.accessibility.*=false")
 
 
 class LiveView:
@@ -156,14 +160,18 @@ def live(cam, viewer=None, max_fps=15):
 	return viewer, LiveView(cam, viewer, max_fps=max_fps)
 
 
-def show(cam, tsec=0, max_fps=15, screenshot=None):
-	"""Blocking live window. Closes after tsec seconds (0 = when closed by hand),
-	saving a screenshot first if `screenshot` is a filename. Returns (camera fps, screen fps)."""
+def show(cam, tsec=0, max_fps=15, screenshot=None, maximized=True):
+	"""Blocking live window. Closes after tsec seconds (0 = when closed by hand, or
+	with Ctrl-C in the terminal), saving a screenshot first if `screenshot` is a
+	filename. Returns (camera fps, screen fps)."""
 	import napari
 	from qtpy.QtCore import QTimer
 
 	viewer, view = live(cam, max_fps=max_fps)
 	result = {}
+	if maximized:
+		viewer.window._qt_window.showMaximized()
+		QTimer.singleShot(1000, viewer.reset_view)   # fit the image once the window has grown
 
 	def finish():
 		result["fps"] = view.fps()
@@ -174,6 +182,8 @@ def show(cam, tsec=0, max_fps=15, screenshot=None):
 		QTimer.singleShot(int(tsec * 1000), finish)
 	try:
 		napari.run()
+	except KeyboardInterrupt:
+		print("Live view closed.")
 	finally:
 		view.close()
 	return result.get("fps", view.fps())
@@ -203,6 +213,8 @@ if __name__ == "__main__":
 	p.add_argument("--max-fps", type=float, default=15, help="screen refresh cap")
 	a = p.parse_args()
 
+	## Only here: in the CLI, scripts save libcamera's full log for crash analysis.
+	os.environ.setdefault("LIBCAMERA_LOG_LEVELS", "*:WARN")
 	cam = camera_from(a.kind, a.kwargs)
 	print(f"camera: {cam!r}")
 	try:
