@@ -101,19 +101,18 @@ class LiveView:
 		self.worker.quit()
 
 	def capture(self, action, name, label, **settings):
-		"""A camera action such as "img", with the live view off. It goes through cam.read()
-		when an experiment is open (so it is logged like a scripted capture), otherwise
-		straight to a file. The window stands still meanwhile."""
+		"""A camera action such as "img", with the live view off, into the open experiment.
+		Without one nothing is recorded. The window stands still meanwhile."""
 		from expframework.experiment import Experiment
+		if Experiment.current is None:
+			label.value = "NOT RECORDED: open an experiment first."
+			warn_no_experiment()
+			return
 
 		def run():
-			if Experiment.current is not None:
-				ok = self.cam.read(action, name, **settings)
-				label.value = f"{name} ({'ok' if ok else 'failed'}, logged)"
-			else:
-				self.cam.actions[action](name, **settings)
-				label.value = os.path.abspath(name)
-			if action == "vid_fast" and os.path.exists(name):
+			ok = self.cam.read(action, name, **settings)
+			label.value = f"{name} ({'ok' if ok else 'failed'}, logged)"
+			if ok and name.endswith(".mjpeg"):
 				label.value = f"{name}\n{frame_rate(name)}"
 		label.value = f"capturing {name} ..."
 		self.pause_for(run)
@@ -131,6 +130,11 @@ class LiveView:
 			self.worker.quit()
 			self.worker.await_workers(msecs=5000)
 			self._frames.close()
+
+
+def warn_no_experiment():
+	from napari.utils.notifications import show_warning
+	show_warning("No experiment is open, so nothing was saved. Open one first (New experiment).")
 
 
 def frame_rate(video):

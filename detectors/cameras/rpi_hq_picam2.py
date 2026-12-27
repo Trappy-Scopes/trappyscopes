@@ -701,6 +701,7 @@ class Camera(AbstractCamera):
     ## The sensor either reads all of itself at up to 40 fps, or only its middle at
     ## up to 120 fps (both 2x2 binned). name: (video size, sensor mode, bits, fps)
     video_modes = {"1520 x 1520, 40 fps":            ((1520, 1520), (2028, 1520), 12, 40),
+                   "1520 x 1520, 25 fps":            ((1520, 1520), (2028, 1520), 12, 25),
                    "whole view 2028 x 1520, 40 fps": ((2028, 1520), (2028, 1520), 12, 40),
                    "middle 990 x 990, 120 fps":      ((990, 990), (1332, 990), 10, 120),
                    "middle 640 x 640, 120 fps":      ((640, 640), (1332, 990), 10, 120)}
