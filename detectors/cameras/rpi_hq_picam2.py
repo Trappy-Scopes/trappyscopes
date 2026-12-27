@@ -451,7 +451,9 @@ class Camera(AbstractCamera):
     ## The camera stays started while a live view runs. The read() actions start
     ## and stop the camera themselves, so a GUI pauses its live view around them.
 
-    live_size = (1088, 1088)   ## the grey "lores" stream that goes to the screen (multiples of 64: no padding)
+    ## The live view shows the whole 4:3 sensor; recordings keep the middle square of it.
+    live_main = (2028, 1520)   ## the whole sensor, 2x2 binned
+    live_size = (1344, 1008)   ## the grey "lores" stream that goes to the screen (width a multiple of 64: no padding)
 
     def _grab(self):
         """One live-view frame: the grey (Y) plane of the lores stream."""
@@ -462,10 +464,10 @@ class Camera(AbstractCamera):
         return frame[:h, :w]
 
     def __start_live__(self):
-        """The recording configuration (same main stream and controls) plus lores."""
+        """The recording controls and format, on the whole sensor, plus lores."""
         if not self.cam.is_open:
             self.open()
-        main = {"size": self.config["main"]["size"], "format": self.config["main"]["format"]}
+        main = {"size": self.live_main, "format": self.config["main"]["format"]}
         live = self.cam.create_video_configuration(main=main, lores={"size": self.live_size},
                                                    controls=self.controls, buffer_count=4, queue=False)
         self.cam.configure(live)

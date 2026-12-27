@@ -13,8 +13,8 @@ distribution of their sizes. One narrow peak suggests a synchronised culture.
 add_panel(live_view) puts all of it in a live view window; the start-up script
 scripts/external/cell_size_startup.py switches it on.
 
-The scale is kept as the width of the field of view, which is the same for the
-live view and for full-resolution pictures taken with the same objective.
+The scale is kept as the width of the field of view of the live view. Recordings
+of the Pi HQ camera are the middle square of it: their width is the live view's height.
 
 AI Generated (Claude, Anthropic), 2026-12-27.
 """
