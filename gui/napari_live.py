@@ -30,6 +30,10 @@ os.environ.setdefault("QT_API", "pyqt6")
 ## for each query it does not know. Hide those; other Qt warnings still show.
 os.environ.setdefault("QT_LOGGING_RULES", "qt.accessibility.*=false")
 
+## Extra panels: functions called with each new LiveView. Start-up scripts add
+## theirs here before the view opens (see scripts/external/cell_size_startup.py).
+PANELS = []
+
 
 class LiveView:
 	"""A live image layer in a napari viewer, fed by cam.frames() in a worker thread."""
@@ -161,7 +165,9 @@ def live(cam, viewer=None, max_fps=15):
 	if os.environ.get("WAYLAND_DISPLAY"):
 		os.environ["QT_QPA_PLATFORM"] = "wayland"
 	viewer = viewer or napari.Viewer(title=f"Trappy-Scopes live: {cam!r}")
-	return viewer, LiveView(cam, viewer, max_fps=max_fps)
+	view = LiveView(cam, viewer, max_fps=max_fps)
+	view.panels = [add(view) for add in PANELS]    # kept, so they live as long as the view
+	return viewer, view
 
 
 def show(cam, tsec=0, max_fps=15, screenshot=None, maximized=True):

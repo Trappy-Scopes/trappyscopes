@@ -477,6 +477,12 @@ class Camera(AbstractCamera):
             self.cam.stop()
         self.configure()
 
+    def sensor_width_um(self):
+        """Width of the imaged part of the sensor. Divided by the width of the
+        field of view it gives the magnification. Needs a running live view."""
+        crop = self.cam.capture_metadata(wait=2)["ScalerCrop"]          # x, y, width, height in sensor pixels
+        return crop[2] * self.cam.camera_properties["UnitCellSize"][0] / 1000   # nm -> um
+
     def set(self, **controls):
         """
         Change camera controls, e.g. set(ExposureTime=10000, AnalogueGain=2.0).
