@@ -340,12 +340,19 @@ def count_cells(views, um_px, cell_um=11):
 	spots = [(v, y, x) for v in range(len(views)) for y, x in (*sharp[v], *blurred[v])]
 	middle = slice(PIECE // 2 - 8, PIECE // 2 + 9)
 	cells, left_out = [], []
+	outlined = []                          # centres of all outlines so far
 	for (v, y, x), piece in zip(spots, _pieces(flats, spots, zoom)):
 		piece = ndi.gaussian_filter(piece, 1.5)
 		dark = piece < 0.3 * np.percentile(piece[middle, middle], 10)      # 30 % as dark as the spot
 		cell = _part_in(ndi.binary_opening(ndi.binary_fill_holes(_part_in(dark, middle)), iterations=3))
 		found = {"view": v, "y": int(y), "x": int(x), "why": "shape"}
 		if cell.any():
+			## Two spots can lie in one cell: count its outline only once.
+			y, x = np.array([y, x]) + (np.array(ndi.center_of_mass(cell)) - PIECE // 2) / zoom
+			if any(v == v2 and np.hypot(y - y2, x - x2) * um_px < cell_um / 2 for v2, y2, x2 in outlined):
+				continue
+			outlined.append((v, y, x))
+			found.update(y=int(y), x=int(x))
 			found.update(measure_shape(cell, piece, um_px / zoom))
 			if not 0.6 * cell_um < 2 * radii(found["area"]) < 1.5 * cell_um:
 				found["why"] = "size"
@@ -552,6 +559,7 @@ class CellSizePanel:
 		self.fps = live.max_fps
 		_stop.clear()
 		self.views = []                        # captured pictures
+		self.views_done = False                # True once they are measured or counted
 		self.unsaved = []                      # functions that save what was made without an experiment
 
 		self.sample = LineEdit(label="sample")
@@ -693,11 +701,16 @@ class CellSizePanel:
 
 	def capture(self):
 		view = self._frame()
-		same = [str(n) for n, before in enumerate(self.views, 1) if same_place(view, before)]
-		self.views.append(view)
-		self.text.value = f"{len(self.views)} view{'s' * (len(self.views) > 1)} captured. Move on, or measure."
+		if self.views_done:                    # measured or counted already: this starts a new set
+			self.views, self.views_done = [], False
+		same = [n for n, before in enumerate(self.views) if same_place(view, before)]
 		if same:
-			self.text.value += f"\nSame place as view {', '.join(same)}: its cells count again."
+			self.views[same[0]] = view
+			self.text.value = f"Same place as view {same[0] + 1}: replaced it.\n"
+		else:
+			self.views.append(view)
+			self.text.value = ""
+		self.text.value += f"{len(self.views)} view{'s' * (len(self.views) > 1)} captured. Move on, or measure."
 
 	def measure(self):
 		"""Measure the cells in all captured views, or in the present one if there are none."""
@@ -705,9 +718,8 @@ class CellSizePanel:
 		if not self.width.value:
 			self.text.value = "Read the scale first, or type the field width."
 			return
-		if not self.views:
-			self.capture()
-		views = np.array(self.views)
+		views = np.array(self.views or [self._frame()])
+		self.views_done = True
 		um_px, cell_um, most = self.width.value / views.shape[2], self.cell_um.value, self.most.value
 		self._remove_layers()
 		self.viewer.add_image(views, name="views", contrast_limits=(0, 255))     # a slider goes through them
@@ -746,9 +758,8 @@ class CellSizePanel:
 		if not self.width.value:
 			self.text.value = "Read the scale first, or type the field width."
 			return
-		if not self.views:
-			self.capture()
-		views = np.array(self.views)
+		views = np.array(self.views or [self._frame()])
+		self.views_done = True
 		um_px, cell_um, df = self.width.value / views.shape[2], self.cell_um.value, self.df.value
 
 		def show(result):
@@ -783,7 +794,7 @@ class CellSizePanel:
 				self.viewer.layers.remove(name)
 
 	def clear(self):
-		self.views, self.unsaved = [], []
+		self.views, self.views_done, self.unsaved = [], False, []
 		self._remove_layers()
 		self.figure.clear()
 		self.canvas.draw_idle()
