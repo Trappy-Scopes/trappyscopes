@@ -273,7 +273,8 @@ class ExpSync:
 		actually be copied -- keeping the filter would have declared them
 		manifest and then silently never synced them (§4).
 		"""
-		files = [f for f in os.listdir(os.getcwd())]
+		## exp_dir, not the working directory: this also works after close().
+		files = os.listdir(self.exp_dir)
 		## AI Generated -- "skip" entries (per-copy policy markers) never transfer.
 		files = [f for f in files if ExpSync._disposition(f) != "skip"]
 
@@ -342,7 +343,7 @@ class ExpSync:
 		## a directory, so one call shape covers every entry sync_dir() walks.
 		result = sync.rclone(
 			"moveto" if remove_source else "copyto",
-			os.path.join(os.getcwd(), file),
+			os.path.join(self.exp_dir, file),
 			f"{self.destination_dir}/{file}",
 			flags=self._rclone_flags(),
 			prefix=ExpSync._sync_prefix(),

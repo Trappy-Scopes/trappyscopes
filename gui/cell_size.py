@@ -351,7 +351,7 @@ def plot(figure, cells):
 
 ## ------------------------------- 4. saving -------------------------------
 
-def save(views, cells, left_out, field_um, cell_um):
+def save(views, cells, left_out, field_um, cell_um, sample=""):
 	"""
 	Every cell to cell_sizes_<time>.csv, the plots to .png and the views to .tif.
 	With an experiment open they go in its folder, and the result becomes a row of its
@@ -382,13 +382,22 @@ def save(views, cells, left_out, field_um, cell_um):
 	if exp and len(cells) > 1:
 		if "cell_size" not in exp.mstreams:
 			exp.new_measurementstream("cell_size", measurements=["cells", "radius_um", "radius_spread", "area_um2", "peaks"],
-									  monitors=["views", "left_out", "field_width_um", "cell_diameter_um", "file"])
+									  monitors=["sample", "views", "left_out", "field_width_um", "cell_diameter_um", "file"])
 		s = summary(cells)
-		exp.mstreams["cell_size"](cells=s["n"], radius_um=float(s["mean_radius"]), radius_spread=float(s["polydispersity"]),
+		exp.mstreams["cell_size"](sample=sample, cells=s["n"], radius_um=float(s["mean_radius"]), radius_spread=float(s["polydispersity"]),
 								  area_um2=float(np.mean([c["area"] for c in cells])), peaks=s["peaks"], views=len(views),
 								  left_out=len(left_out), field_width_um=float(field_um), cell_diameter_um=float(cell_um),
 								  file=os.path.basename(table_file))
 	return table_file
+
+
+def send(exp):
+	"""exp.sync_dir(), and in words how it went. exp may be closed already."""
+	exp.sync_dir()
+	ok = [transfer["attribs"]["ok"] for transfer in exp.transfers()]
+	if not ok or not all(ok):
+		return f"Experiment {exp.eid}: {ok.count(False)} of {len(ok)} copies to the file server FAILED.\nEverything is still in {exp.exp_dir}"
+	return f"Experiment {exp.eid} closed.\nOn the file server: all {len(ok)} files and folders."
 
 
 def measure_files(files, field_um, most=1000, cell_um=11):
@@ -460,13 +469,16 @@ class CellSizePanel:
 		self.viewer.window._qt_window.installEventFilter(self._on_close)
 
 	def toggle_experiment(self):
-		"""Start an experiment named after the sample, or close the open one. Everything
-		saved while it is open goes in its folder."""
+		"""Start an experiment named after the sample, or close the open one and send it to
+		the file server. Everything saved while it is open goes in its folder."""
 		from expframework.experiment import Experiment
+		from expframework.expsync import ExpSync
 		if Experiment.current:
-			eid = Experiment.current.eid
-			Experiment.current.close()
-			self.text.value = f"Experiment {eid} closed."
+			exp = Experiment.current
+			exp.close()
+			self.text.value = f"Experiment {exp.eid} closed."
+			if ExpSync.active:                        # a file server is set up in the config
+				self._run(lambda: send(exp), self._show_text, self.text.value + "\nCopying it to the file server...")
 		else:
 			exp = Experiment.Construct(["cell", "size", *self.sample.value.replace(".", "_").split()])
 			exp.params.update(sample=self.sample.value, protocol="cell size distribution")
@@ -475,10 +487,12 @@ class CellSizePanel:
 			self.text.value = f"Experiment {exp.eid} open.\nMeasurements are saved in its folder."
 		self.show_experiment()
 
+	def _show_text(self, text):
+		self.text.value = text
+
 	def show_experiment(self):
 		from expframework.experiment import Experiment
 		self.experiment.text = "Close experiment" if Experiment.current else "New experiment"
-		self.sample.enabled = not Experiment.current
 
 	def _run(self, analyse, show, message, progress=None):
 		"""analyse() in a thread, then show(its result); errors go to the text line.
@@ -600,7 +614,7 @@ class CellSizePanel:
 		if not self.cells:
 			self.text.value = "Nothing measured yet."
 			return
-		file = save(self.views, self.cells, self.left_out, self.width.value, self.cell_um.value)
+		file = save(self.views, self.cells, self.left_out, self.width.value, self.cell_um.value, self.sample.value)
 		print("saved", file)
 		self.text.value += f"\nsaved {os.path.basename(file)}"
 

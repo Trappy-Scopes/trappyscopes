@@ -28,6 +28,8 @@ os.environ.setdefault("QT_API", "pyqt6")
 ## One maths thread, for `python -m gui.napari_live`; see launcher/__init__.py.
 os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
 
+import numpy as np
+
 ## Pi OS's screen reader (Orca) queries every window, and Qt prints a warning
 ## for each query it does not know. Hide those; other Qt warnings still show.
 os.environ.setdefault("QT_LOGGING_RULES", "qt.accessibility.*=false")
@@ -96,21 +98,23 @@ class LiveView:
 		self.cam.stop()
 		self.worker.quit()
 
-	def snap_to_file(self, label):
-		"""Snap through cam.read("img") when an experiment is open (so it is logged
-		like a scripted capture), otherwise straight to a file."""
+	def capture(self, action, name, label, **settings):
+		"""A camera action such as "img", with the live view off. It goes through cam.read()
+		when an experiment is open (so it is logged like a scripted capture), otherwise
+		straight to a file. The window stands still meanwhile."""
 		from expframework.experiment import Experiment
-		name = time.strftime("snap_%Y%m%d_%H%M%S.png")
 
-		def capture():
+		def run():
 			if Experiment.current is not None:
-				ok = self.cam.read("img", name)
+				ok = self.cam.read(action, name, **settings)
 				label.value = f"{name} ({'ok' if ok else 'failed'}, logged)"
 			else:
-				self.cam.actions["img"](name)
+				self.cam.actions[action](name, **settings)
 				label.value = os.path.abspath(name)
-		label.value = "capturing..."
-		self.pause_for(capture)
+			if action == "vid_fast" and os.path.exists(name):
+				label.value = f"{name}\n{frame_rate(name)}"
+		label.value = f"capturing {name} ..."
+		self.pause_for(run)
 
 	def fps(self):
 		dt = time.monotonic() - self.stats["t0"]
@@ -125,6 +129,14 @@ class LiveView:
 			self.worker.quit()
 			self.worker.await_workers(msecs=5000)
 			self._frames.close()
+
+
+def frame_rate(video):
+	"""Frames, real frame rate and dropped frames of a .mjpeg, from its .tpts file."""
+	t = np.loadtxt(video.replace(".mjpeg", ".tpts"), comments="#")      # ms
+	step = np.diff(t)
+	dropped = int(np.sum(np.round(step / np.median(step)) - 1))
+	return f"{len(t)} frames, {1000 / step.mean():.0f} fps, {dropped} dropped"
 
 
 def _OnClose(fn):
@@ -150,14 +162,20 @@ def _OnClose(fn):
 
 
 def _controls(live):
-	"""Frame-rate readout and a Snap button."""
-	from magicgui.widgets import Container, Label, PushButton
+	"""Frame-rate readout, Snap, and Record for cameras that can do a fast video."""
+	from magicgui.widgets import Container, Label, PushButton, SpinBox
 	from qtpy.QtCore import QTimer
 
 	rate = Label(value="camera – fps | screen – fps")
 	snapped = Label(value="")
 	snap = PushButton(text="Snap")
-	snap.changed.connect(lambda: live.snap_to_file(snapped))
+	snap.changed.connect(lambda: live.capture("img", time.strftime("snap_%Y%m%d_%H%M%S.png"), snapped))
+	seconds = SpinBox(label="video (s)", value=10, min=1, max=60)
+	size = SpinBox(label="middle square (px)", value=640, min=128, max=990, step=64)
+	record = PushButton(text="Record fast video")
+	record.changed.connect(lambda: live.capture("vid_fast", time.strftime("video_%Y%m%d_%H%M%S.mjpeg"), snapped,
+												tsec=seconds.value, size=size.value))
+	fast = [seconds, size, record] if "vid_fast" in getattr(live.cam, "actions", {}) else []
 
 	last = {"t": time.monotonic(), "cam": 0, "shown": 0}
 	def tick():
@@ -170,7 +188,7 @@ def _controls(live):
 	timer.timeout.connect(tick)
 	timer.start(1000)
 
-	box = Container(widgets=[rate, snap, snapped])
+	box = Container(widgets=[rate, snap, *fast, snapped])
 	box._timer = timer   # keep it alive with the widget
 	return box
 

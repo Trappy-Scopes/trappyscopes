@@ -314,6 +314,7 @@ class Camera(AbstractCamera):
                           "vid_noprev"    : self.__video_noprev__,
                           "vid_mjpeg_tpts": self.__vid_mjpeg_tpts__,
                           "vid_mjpeg_tpts_multi":self.__vid_mjpeg_tpts_multi__,
+                          "vid_fast"      : self.__vid_fast__,
                           "img_formatted":self.__image_fomatted__,
                           "lux_estimate" : self.__lux_estimate__
                         }
@@ -695,6 +696,32 @@ class Camera(AbstractCamera):
         if show_preview:
             self.cam.stop_preview()
         #self.close()
+
+
+    fast_mode = (1332, 990)    ## the sensor's fastest mode: 120 fps, 2x2 binned, middle of the sensor only
+
+    def __vid_fast__(self, filename, tsec=10, size=640, fps=120, **kwargs):
+        """
+        A short, fast video of the middle of the field of view, size x size pixels
+        (at most 990), as .mjpeg and .tpts. A pixel is as large as in "img".
+
+        The exposure is cut to what the frame rate allows; the gain makes up for it,
+        so the brightness stays but the noise goes up.
+        """
+        size = min(size, self.fast_mode[1])
+        exposure = min(self.controls["ExposureTime"], int(0.95e6 / fps))
+        gain = self.controls["AnalogueGain"] * self.controls["ExposureTime"] / exposure
+        width, height = self.cam.sensor_resolution
+        crop = ((width - 2 * size) // 2, (height - 2 * size) // 2, 2 * size, 2 * size)     # in sensor pixels
+        fast = {**self.controls, "ExposureTime": exposure, "AnalogueGain": gain, "ScalerCrop": crop,
+                "FrameDurationLimits": (int(1e6 / fps), int(1e6 / fps))}
+        self.cam.configure(self.cam.create_video_configuration(
+            main={"size": (size, size), "format": self.config["main"]["format"]}, raw={"size": self.fast_mode},
+            controls=fast, buffer_count=12, queue=False))
+        try:
+            self.__vid_mjpeg_tpts__(filename, tsec=tsec)
+        finally:
+            self.configure()          # back to the recording configuration
 
 
     def __vid_mjpeg_tpts_multi__(self, filename_fn, no_splits=1, tsec=30, show_preview=False, **kwargs):
