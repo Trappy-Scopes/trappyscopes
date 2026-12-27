@@ -451,7 +451,7 @@ class Camera(AbstractCamera):
     ## The camera stays started while a live view runs. The read() actions start
     ## and stop the camera themselves, so a GUI pauses its live view around them.
 
-    live_size = (760, 760)   ## the small grey "lores" stream that goes to the screen
+    live_size = (1088, 1088)   ## the grey "lores" stream that goes to the screen (multiples of 64: no padding)
 
     def _grab(self):
         """One live-view frame: the grey (Y) plane of the lores stream."""
