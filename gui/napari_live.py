@@ -30,6 +30,10 @@ os.environ.setdefault("QT_API", "pyqt6")
 ## for each query it does not know. Hide those; other Qt warnings still show.
 os.environ.setdefault("QT_LOGGING_RULES", "qt.accessibility.*=false")
 
+## Pi OS's desktop is Wayland: use it directly, X only as the fallback.
+if os.environ.get("WAYLAND_DISPLAY"):
+	os.environ.setdefault("QT_QPA_PLATFORM", "wayland;xcb")
+
 
 class LiveView:
 	"""A live image layer in a napari viewer, fed by cam.frames() in a worker thread."""
