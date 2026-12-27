@@ -122,13 +122,23 @@ class LiveView:
 
 
 def _OnClose(fn):
-	"""A Qt event filter that calls fn() when its window is closed."""
-	from qtpy.QtCore import QEvent, QObject
+	"""
+	A Qt event filter that calls fn() when its window is closed.
+
+	Clicking the window's X closes it at once. napari would first ask twice, once
+	because of the live view's own thread, and Cancel would leave a stopped view.
+	"""
+	from qtpy.QtCore import QEvent, QObject, QTimer
 
 	class OnClose(QObject):
-		def eventFilter(self, obj, event):
-			if event.type() == QEvent.Type.Close:
-				fn()
+		def eventFilter(self, window, event):
+			if event.type() != QEvent.Type.Close:
+				return False
+			if event.spontaneous():                 # from the X: close from here instead
+				event.ignore()
+				QTimer.singleShot(0, window.close)
+				return True
+			fn()
 			return False
 	return OnClose()
 
