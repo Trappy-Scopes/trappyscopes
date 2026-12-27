@@ -7,7 +7,8 @@ distribution of their sizes. One narrow peak suggests a synchronised culture.
 
 1. scale_from_grid(img)      um per pixel, from the lines of a Neubauer improved
                              hemocytometer (50 um and 250 um squares)
-2. find_cells(img, um_px)    outlines the cells with Cellpose: a label image and areas
+2. find_cells(img, um_px)    outlines the cells with Cellpose: a label image and areas;
+                             outline_cells() does several images at once
 3. summary(areas)            mean radius, polydispersity, number of peaks
 
 add_panel(live_view) puts all of it in a live view window; the start-up script
@@ -114,57 +115,79 @@ def nearest_objective(magnification):
 ## ------------------------------- 2. cells -------------------------------
 
 def find_cells(img, um_px, most=100, cell_um=7.6):
+	"""Outline the cells in one image: (labels, areas in um2). See outline_cells()."""
+	labels, areas = np.zeros((1, *img.shape), int), []
+	for labels, areas, done, total in outline_cells([img], um_px, most, cell_um):
+		pass
+	return labels[0], np.array([area for view, area in areas])
+
+
+def outline_cells(views, um_px, most=100, cell_um=7.6):
 	"""
-	Outline the cells with Cellpose (model cyto3). Returns (labels, areas in um2).
+	Outline the cells in several images of the same size, with Cellpose (model cyto3).
+	A generator: after each spot it yields (labels, areas, spots done, spots in all).
+	labels is one stack for all views, areas a list of (view, um2); both keep growing.
 
 	Cellpose is slow without a GPU, and most of an image is empty. So a quick search
 	for dark spots says where cells may be, and Cellpose gets one small piece of the
 	image around each: ~1.5 s per cell on a Raspberry Pi 4, whatever the field.
 
-	most: at most this many spots are outlined, picked at random.
+	most: at most this many spots are outlined, picked at random from all the views.
 	cell_um: rough cell diameter. Cellpose was trained on cells 30 pixels wide, so
-	the image is enlarged (or reduced) until the cells are.
+	the pieces are enlarged (or reduced) until the cells are.
 	"""
 	from scipy import ndimage as ndi
-	from skimage import feature
-
-	## Even out the background and cut off the bright grid lines.
-	flat = _flat(img)
-	noise = 1.48 * np.median(np.abs(flat - np.median(flat)))
-	flat = np.minimum(flat, 4 * noise)
 
 	zoom = 30 * um_px / cell_um
-	spots = feature.peak_local_max(ndi.gaussian_filter(-flat, 6 / zoom), min_distance=max(1, round(12 / zoom)),
-								   threshold_abs=5 * noise, exclude_border=False)
+	views, noises, spots = zip(*(_dark_spots(view, zoom) for view in views))
+	spots = [(v, y, x) for v, found in enumerate(spots) for y, x in found]
 	spots = np.random.default_rng(0).permutation(spots)[:most]
 
 	## One piece per spot: steps[i] is how far its row or column i is from the spot.
 	steps = (np.arange(PIECE) - PIECE // 2) / zoom
-	smooth = ndi.spline_filter(ndi.gaussian_filter(flat, 0.5 / zoom) if zoom < 1 else flat)
-	pieces = [ndi.map_coordinates(smooth, np.meshgrid(y + steps, x + steps, indexing="ij"), prefilter=False, mode="reflect")
-			  for y, x in spots]
+	smooth = [ndi.spline_filter(ndi.gaussian_filter(view, 0.5 / zoom) if zoom < 1 else view) for view in views]
+	pieces = [ndi.map_coordinates(smooth[v], np.meshgrid(y + steps, x + steps, indexing="ij"), prefilter=False, mode="reflect")
+			  for v, y, x in spots]
 
-	## Draw the cell in the middle of each piece in the image, which gets a frame of
+	## Draw the cell in the middle of each piece in its view, which gets a frame of
 	## -1 so that pieces can stick out over its edge.
 	reach = int(steps[-1])
-	labels = np.pad(np.zeros(img.shape, int), reach, constant_values=-1)
+	framed = np.pad(np.zeros((len(views), *views[0].shape), np.int32), ((0, 0), (reach, reach), (reach, reach)), constant_values=-1)
+	labels = framed[:, reach:-reach, reach:-reach]
 	to_piece = (np.arange(-reach, reach + 1) * zoom + PIECE // 2).round().astype(int)
-	areas = []
 	centre = slice(PIECE // 2 - 6, PIECE // 2 + 7)
-	for (y, x), piece, found in zip(spots, pieces, _cellpose(pieces)):
+	areas = []
+	for done, (number, found) in enumerate(_cellpose(pieces), 1):
 		middle = found[centre, centre]
-		if not middle.any():
-			continue
-		cell = found == np.bincount(middle[middle > 0]).argmax()
-		window = labels[y:y + 2 * reach + 1, x:x + 2 * reach + 1]
-		drawn = cell[np.ix_(to_piece, to_piece)]
-		cut_off = (window[drawn] < 0).any()
-		drawn_before = (window[drawn] > 0).mean() > 0.3 if drawn.any() else True
-		empty = piece[cell].mean() > -3 * noise     # Cellpose outlines bits of background too
-		if not (cut_off or drawn_before or empty):
-			areas.append(cell.sum() * (um_px / zoom)**2)
-			window[drawn] = len(areas)
-	return labels[reach:-reach, reach:-reach], np.array(areas)
+		if middle.any():
+			cell = found == np.bincount(middle[middle > 0]).argmax()
+			v, y, x = spots[number]
+			window = framed[v, y:y + 2 * reach + 1, x:x + 2 * reach + 1]
+			drawn = cell[np.ix_(to_piece, to_piece)]
+			cut_off = (window[drawn] < 0).any()
+			drawn_before = (window[drawn] > 0).mean() > 0.3 if drawn.any() else True
+			empty = pieces[number][cell].mean() > -3 * noises[v]     # Cellpose outlines bits of background too
+			if not (cut_off or drawn_before or empty):
+				areas.append((v, cell.sum() * (um_px / zoom)**2))
+				window[drawn] = len(areas)
+		yield labels, areas, done, len(pieces)
+
+
+def _dark_spots(img, zoom):
+	"""The quick search: (image with an even background and no bright lines, its
+	noise, the dark spots in it as rows of y, x)."""
+	from scipy.ndimage import gaussian_filter
+	from skimage.feature import peak_local_max
+	flat = _flat(img)
+	noise = 1.48 * np.median(np.abs(flat - np.median(flat)))
+	flat = np.minimum(flat, 4 * noise)
+	darkness = gaussian_filter(-flat, 6 / zoom)
+	spots = peak_local_max(darkness, min_distance=max(1, round(12 / zoom)), threshold_abs=5 * noise, exclude_border=False)
+	if len(spots):
+		## Drop faint smudges: cells are at least half as dark as the darkest spots.
+		dark = darkness[tuple(spots.T)]
+		spots = spots[dark > np.percentile(dark, 90) / 2]
+	return flat, noise, spots
 
 
 PIECE = 128          # pixels; a cell is ~30 wide in it
@@ -174,29 +197,30 @@ _stop = threading.Event()      # set when the window closes
 
 def _cellpose(pieces, workers=2):
 	"""
-	Labels for each piece. Cellpose runs as separate programs at low priority, which
-	share the pieces: faster than one with more threads, and the live view stays smooth.
+	Yields (number of the piece, its labels) as they get done. Cellpose runs as separate
+	programs at low priority, which share the pieces: faster than one with more threads,
+	and the live view stays smooth.
 	"""
+	if not len(pieces):
+		return
 	with tempfile.TemporaryDirectory() as folder:
-		shares = [pieces[i::workers] for i in range(workers)]
-		for i, share in enumerate(shares):
-			np.save(f"{folder}/{i}.npy", np.array(share, np.float32))
-		_running[:] = [subprocess.Popen(["nice", "-n", "10", sys.executable, "-W", "ignore", __file__, f"{folder}/{i}.npy"],
-										stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
-					   for i, share in enumerate(shares) if share]
+		np.save(f"{folder}/pieces.npy", np.array(pieces, np.float32))
+		read, write = os.pipe()                  # all programs report to this one pipe
+		with open(f"{folder}/errors.txt", "w") as errors:
+			_running[:] = [subprocess.Popen(["nice", "-n", "10", sys.executable, "-W", "ignore", __file__, folder, str(i), str(workers)],
+											stdout=write, stderr=errors)
+						   for i in range(workers)]
+		os.close(write)
 		if _stop.is_set():
 			_stop_cellpose()
-		errors = [p.communicate()[1] for p in _running]
-		for program, error in zip(_running, errors):
-			if _stop.is_set():
-				return [np.zeros((PIECE, PIECE), int)] * len(pieces)
-			if program.returncode:
-				raise RuntimeError("Cellpose failed: " + error.strip().splitlines()[-1])
-		labels = [None] * len(pieces)
-		for i, share in enumerate(shares):
-			if share:
-				labels[i::workers] = np.load(f"{folder}/{i}.npy")
-		return labels
+		with open(read) as reports:
+			for line in reports:
+				if line.startswith("done "):
+					number = int(line.split()[1])
+					yield number, np.load(f"{folder}/labels_{number}.npy")
+		failed = [p for p in _running if p.wait() != 0]
+		if failed and not _stop.is_set():
+			raise RuntimeError("Cellpose failed: " + (open(f"{folder}/errors.txt").read().strip().splitlines() or ["?"])[-1])
 
 
 def _stop_cellpose():
@@ -206,16 +230,18 @@ def _stop_cellpose():
 			program.terminate()
 
 
-def _outline_file(path):
-	"""What each of those programs does: replace the pieces in the file by their labels."""
+def _outline_share(folder, first, every):
+	"""What each of those programs does: outline pieces first, first + every, ..."""
 	import torch
 	from cellpose import core, models
 	torch.set_num_threads(1)
-	pieces = np.load(path)
-	low, high = np.percentile(pieces, [1, 99], axis=(1, 2), keepdims=True)
+	pieces = np.load(f"{folder}/pieces.npy")
 	model = models.CellposeModel(gpu=core.use_gpu(), model_type="cyto3")
-	labels = model.eval(list((pieces - low) / (high - low)), diameter=30, channels=[0, 0], normalize=False)[0]
-	np.save(path, np.array(labels, int))
+	for number in range(first, len(pieces), every):
+		low, high = np.percentile(pieces[number], [1, 99])
+		labels = model.eval((pieces[number] - low) / (high - low), diameter=30, channels=[0, 0], normalize=False)[0]
+		np.save(f"{folder}/labels_{number}.npy", labels.astype(int))
+		print("done", number, flush=True)
 
 
 ## ------------------------------- 3. distribution -------------------------------
@@ -247,47 +273,50 @@ def summary(areas):
 ## ------------------------------- napari panel -------------------------------
 
 class CellSizePanel:
-	"""Dock widget: read the scale, measure cells in one or more fields, show and
-	save the distribution. The analysis runs in a thread, so the live view goes on."""
+	"""
+	Dock widget: read the scale, capture views, measure the cells in all of them, show
+	and save the distribution.
+
+	A view is a still copy of the live picture. Cellpose works on those copies, in the
+	background, so the live view goes on and the stage can be moved.
+	"""
 
 	def __init__(self, live):
-		from magicgui.widgets import Container, FloatSpinBox, Label, PushButton, SpinBox, create_widget
+		from magicgui.widgets import Container, FloatSpinBox, Label, PushButton, SpinBox
 		from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
 		from matplotlib.figure import Figure
-		from napari.layers import Image
 
 		from gui.napari_live import _OnClose
 
 		self.live, self.viewer = live, live.viewer
 		_stop.clear()
-		self.fields = []                       # one array of cell areas (um2) per measured image
+		self.views = []                        # captured pictures
+		self.cells = []                        # (view, area in um2) of each measured cell
 
-		self.image = create_widget(annotation=Image, label="image")
 		self.width = FloatSpinBox(label="field width (um)", value=0, min=0, max=100000, step=1)
 		self.most = SpinBox(label="cells to measure", value=100, min=10, max=5000, step=50)
 		self.text = Label(value="Focus on the hemocytometer grid, then 1.")
 		self.buttons = {}
-		for name, action in (("1. Read scale from grid", self.read_scale), ("2. Measure cells", self.measure),
-							 ("Live", self.back_to_live), ("Clear", self.clear), ("Save", self.save)):
+		for name, action in (("1. Read scale from grid", self.read_scale), ("2. Capture this view", self.capture),
+							 ("3. Measure cells", self.measure), ("Live", self.back_to_live), ("Clear", self.clear), ("Save", self.save)):
 			self.buttons[name] = PushButton(text=name)
 			self.buttons[name].changed.connect(action)
 
-		read, measure, *small = self.buttons.values()
+		read, capture, measure, *small = self.buttons.values()
 		row = Container(widgets=small, layout="horizontal", labels=False)
-		self.box = Container(widgets=[self.image, self.width, read, self.most, measure, row, self.text])
+		self.box = Container(widgets=[self.width, read, capture, self.most, measure, row, self.text])
 		self.figure = Figure(figsize=(3, 2.5), layout="constrained")
 		self.canvas = FigureCanvasQTAgg(self.figure)
 		self.canvas.setMinimumHeight(260)
 		self.box.native.layout().addWidget(self.canvas)
 		self.viewer.window.add_dock_widget(self.box, area="right", name="cell size")
-		self.image.reset_choices()
-		self.image.value = live.layer
 		self._on_close = _OnClose(_stop_cellpose)
 		self.viewer.window._qt_window.installEventFilter(self._on_close)
 
-	def _run(self, analyse, show, message):
+	def _run(self, analyse, show, message, progress=None):
 		"""analyse() in a thread, then show(its result); errors go to the text line.
-		Nothing is shown if the window was closed in the meantime."""
+		If it is a generator, progress() gets what it yields. Nothing is shown if the
+		window was closed in the meantime."""
 		from superqt.utils import thread_worker
 
 		def done(result):
@@ -306,13 +335,15 @@ class CellSizePanel:
 		self.text.value = message
 		self.worker = thread_worker(analyse)()
 		self.worker.returned.connect(done)
+		if progress:
+			self.worker.yielded.connect(lambda update: self.live.closed or progress(*update))
 		self.worker.errored.connect(failed)
 		self.worker.finished.connect(finished)
 		self.worker.start()
 
 	def _frame(self):
-		"""A grey copy of the chosen image as it is now."""
-		frame = np.array(self.image.value.data)
+		"""A grey copy of the live picture as it is now."""
+		frame = np.array(self.live.layer.data)
 		return frame[..., 0] if frame.ndim == 3 else frame
 
 	def read_scale(self):
@@ -330,26 +361,45 @@ class CellSizePanel:
 				self.text.value += f", {nearest_objective(sensor / result[0])}x objective ({sensor / result[0]:.1f}x)"
 		self._run(analyse, show, "Reading the grid...")
 
+	def capture(self):
+		self.views.append(self._frame())
+		self.text.value = f"{len(self.views)} view{'s' * (len(self.views) > 1)} captured. Move on, or measure."
+
 	def measure(self):
+		"""Measure the cells in all captured views, or in the present one if there are none."""
 		if not self.width.value:
 			self.text.value = "Read the scale first, or type the field width."
 			return
-		frame = self._frame()
-		um_px = self.width.value / frame.shape[1]
+		if not self.views:
+			self.capture()
+		views = np.array(self.views)
+		um_px = self.width.value / views.shape[2]
+		self._remove_layers()
+		self.viewer.add_image(views, name="views", contrast_limits=(0, 255))     # a slider goes through them
+		outlines = self.viewer.add_labels(np.zeros(views.shape, np.int32), name="cells")
+		outlines.contour = 1
+		self.viewer.dims.set_current_step(0, 0)
 
-		def show(result):
-			labels, areas = result
-			for name in ("measured image", "cells"):
-				if name in self.viewer.layers:
-					self.viewer.layers.remove(name)
-			self.viewer.add_image(frame, name="measured image", contrast_limits=(0, 255))
-			self.viewer.add_labels(labels, name="cells").contour = 1
-			self.fields.append(areas)
+		def analyse():
+			cells = []
+			for labels, cells, done, total in outline_cells(views, um_px, self.most.value):
+				yield labels, len(cells), done, total
+			return cells
+
+		def progress(labels, found, done, total):
+			self.text.value = f"Cellpose: {done} of {total} spots, {found} cells"
+			if done % 5 == 0 or done == total:
+				outlines.data = labels
+
+		def show(cells):
+			self.cells = cells
 			self.show_distribution(um_px)
-		self._run(lambda: find_cells(frame, um_px, self.most.value), show, "Cellpose is outlining the cells...")
+
+		self._run(analyse, show, "Starting Cellpose...", progress)
+		self.buttons["Live"].enabled = True      # it goes on under the live view
 
 	def show_distribution(self, um_px=None):
-		areas = np.concatenate(self.fields) if self.fields else np.array([])
+		areas = np.array([area for view, area in self.cells])
 		self.figure.clear()
 		if len(areas) < 2:
 			self.text.value = f"{len(areas)} cells found."
@@ -368,28 +418,36 @@ class CellSizePanel:
 		self.canvas.draw_idle()
 
 	def back_to_live(self):
-		for name in ("measured image", "cells"):
+		"""Hide the captured views; the eye icons in the layer list bring them back."""
+		for name in ("views", "cells"):
 			if name in self.viewer.layers:
 				self.viewer.layers[name].visible = False
 
+	def _remove_layers(self):
+		for name in ("views", "cells"):
+			if name in self.viewer.layers:
+				self.viewer.layers.remove(name)
+
 	def clear(self):
-		self.fields = []
-		self.back_to_live()
+		self.views, self.cells = [], []
+		self._remove_layers()
 		self.show_distribution()
 
 	def save(self):
-		"""Every cell to cell_sizes_<time>.csv and the plot to .png, in the current
-		folder (the experiment's own, when one is open)."""
-		import csv, os, time
-		if not self.fields:
+		"""Every cell to cell_sizes_<time>.csv, the plot to .png and the views to .tif, in
+		the current folder (the experiment's own, when one is open)."""
+		import csv, time
+		from skimage import io
+		if not self.cells:
 			self.text.value = "Nothing measured yet."
 			return
 		name = time.strftime("cell_sizes_%Y%m%d_%H%M%S")
 		with open(name + ".csv", "w", newline="") as f:
 			table = csv.writer(f)
-			table.writerow(["image", "area_um2", "radius_um", "field_width_um"])
-			for i, areas in enumerate(self.fields, 1):
-				table.writerows([i, round(a, 3), round(r, 3), self.width.value] for a, r in zip(areas, radii(areas)))
+			table.writerow(["view", "area_um2", "radius_um", "field_width_um"])
+			for view, area in self.cells:
+				table.writerow([view + 1, round(area, 3), round(radii(area), 3), self.width.value])
+		io.imsave(name + ".tif", np.array(self.views), check_contrast=False)
 		self.figure.savefig(name + ".png", dpi=150)
 		self.text.value += f"\nsaved {os.path.abspath(name)}.csv"
 
@@ -399,4 +457,4 @@ def add_panel(live):
 
 
 if __name__ == "__main__":
-	_outline_file(sys.argv[1])
+	_outline_share(sys.argv[1], int(sys.argv[2]), int(sys.argv[3]))

@@ -62,11 +62,15 @@ class LiveView:
 
 		@thread_worker
 		def stream():
-			last = 0.0
+			sent, due = 0, 0.0
 			for frame, meta in self._frames:
 				self.stats["cam_n"] += 1
-				if time.monotonic() - last >= 1.0 / self.max_fps:
-					last = time.monotonic()
+				now = time.monotonic()
+				## Skip frames above max_fps. And never let more than one wait to be drawn:
+				## on a slow screen they would pile up and freeze the window.
+				if now >= due and sent - self.stats["shown_n"] <= 1:
+					due = max(due + 1.0 / self.max_fps, now)
+					sent += 1
 					yield frame
 
 		self.worker = stream()
