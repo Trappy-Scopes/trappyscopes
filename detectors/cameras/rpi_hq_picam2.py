@@ -716,7 +716,7 @@ class Camera(AbstractCamera):
         fast = {**self.controls, "ExposureTime": exposure, "AnalogueGain": gain, "ScalerCrop": crop,
                 "FrameDurationLimits": (int(1e6 / fps), int(1e6 / fps))}
         self.cam.configure(self.cam.create_video_configuration(
-            main={"size": (size, size), "format": self.config["main"]["format"]}, raw={"size": self.fast_mode},
+            main={"size": (size, size), "format": self.config["main"]["format"]}, sensor={"output_size": self.fast_mode, "bit_depth": 10},
             controls=fast, buffer_count=12, queue=False))
         try:
             self.__vid_mjpeg_tpts__(filename, tsec=tsec)
