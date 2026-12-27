@@ -349,7 +349,7 @@ def count_cells(views, um_px, cell_um=11):
 			found.update(measure_shape(cell, piece, um_px / zoom))
 			if not 0.6 * cell_um < 2 * radii(found["area"]) < 1.5 * cell_um:
 				found["why"] = "size"
-			elif found["fit"] >= 0.85:
+			elif found["fit"] >= 0.93:             # cells 0.95 and up, unless a grid line cuts them; debris ~0.90
 				found["why"] = ""
 		(left_out if found["why"] else cells).append(found)
 	return cells, left_out
