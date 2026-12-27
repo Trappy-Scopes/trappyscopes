@@ -30,8 +30,10 @@ os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
 
 import numpy as np
 
-## Pi OS's screen reader (Orca) queries every window, and Qt prints a warning
-## for each query it does not know. Hide those; other Qt warnings still show.
+## Pi OS's screen reader (Orca) gets every key press first, and each letter then
+## takes over a second in this window. An address without a server keeps Qt from
+## talking to it, here only. The other line hides Qt's warnings about its queries.
+os.environ.setdefault("AT_SPI_BUS_ADDRESS", "unix:path=/nonexistent")
 os.environ.setdefault("QT_LOGGING_RULES", "qt.accessibility.*=false")
 
 ## Extra panels: functions called with each new LiveView. Start-up scripts add
