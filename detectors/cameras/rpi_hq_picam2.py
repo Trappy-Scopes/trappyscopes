@@ -698,27 +698,34 @@ class Camera(AbstractCamera):
         #self.close()
 
 
-    fast_mode = (1332, 990)    ## the sensor's fastest mode: 120 fps, 2x2 binned, middle of the sensor only
+    ## The sensor either reads all of itself at up to 40 fps, or only its middle at
+    ## up to 120 fps (both 2x2 binned). name: (video size, sensor mode, bits, fps)
+    video_modes = {"1520 x 1520, 40 fps":            ((1520, 1520), (2028, 1520), 12, 40),
+                   "whole view 2028 x 1520, 40 fps": ((2028, 1520), (2028, 1520), 12, 40),
+                   "middle 990 x 990, 120 fps":      ((990, 990), (1332, 990), 10, 120),
+                   "middle 640 x 640, 120 fps":      ((640, 640), (1332, 990), 10, 120)}
 
-    def __vid_fast__(self, filename, tsec=10, size=640, fps=120, **kwargs):
+    def __vid_fast__(self, filename, tsec=3, mode="1520 x 1520, 40 fps", **kwargs):
         """
-        A short, fast video of the middle of the field of view, size x size pixels
-        (at most 990), as .mjpeg and .tpts. A pixel is as large as in "img".
+        A short video at the camera's highest rate for its size, as .mjpeg and .tpts.
+        mode: one of video_modes. A pixel is as large as in "img" in all of them.
 
-        The exposure is cut to what the frame rate allows; the gain makes up for it,
-        so the brightness stays but the noise goes up.
+        If the exposure is too long for the frame rate it is cut, and the gain makes up
+        for it: the brightness stays but the noise goes up.
         """
-        size = min(size, self.fast_mode[1])
+        size, sensor, bits, fps = self.video_modes[mode]
         exposure = min(self.controls["ExposureTime"], int(0.95e6 / fps))
         gain = self.controls["AnalogueGain"] * self.controls["ExposureTime"] / exposure
-        width, height = self.cam.sensor_resolution
-        crop = ((width - 2 * size) // 2, (height - 2 * size) // 2, 2 * size, 2 * size)     # in sensor pixels
-        fast = {**self.controls, "ExposureTime": exposure, "AnalogueGain": gain, "ScalerCrop": crop,
+        full, crop = self.cam.sensor_resolution, (2 * size[0], 2 * size[1])                # in sensor pixels
+        fast = {**self.controls, "ExposureTime": exposure, "AnalogueGain": gain,
+                "ScalerCrop": ((full[0] - crop[0]) // 2, (full[1] - crop[1]) // 2, *crop),
                 "FrameDurationLimits": (int(1e6 / fps), int(1e6 / fps))}
         self.cam.configure(self.cam.create_video_configuration(
-            main={"size": (size, size), "format": self.config["main"]["format"]}, sensor={"output_size": self.fast_mode, "bit_depth": 10},
+            main={"size": size, "format": self.config["main"]["format"]}, sensor={"output_size": sensor, "bit_depth": bits},
             controls=fast, buffer_count=12, queue=False))
         try:
+            self.cam.start()
+            self.cam.capture_metadata()          # frames are coming: tsec counts from here
             self.__vid_mjpeg_tpts__(filename, tsec=tsec)
         finally:
             self.configure()          # back to the recording configuration

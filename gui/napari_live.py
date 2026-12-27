@@ -165,19 +165,21 @@ def _OnClose(fn):
 
 def _controls(live):
 	"""Frame-rate readout, Snap, and Record for cameras that can do a fast video."""
-	from magicgui.widgets import Container, Label, PushButton, SpinBox
+	from magicgui.widgets import ComboBox, Container, Label, PushButton, SpinBox
 	from qtpy.QtCore import QTimer
 
 	rate = Label(value="camera – fps | screen – fps")
 	snapped = Label(value="")
 	snap = PushButton(text="Snap")
 	snap.changed.connect(lambda: live.capture("img", time.strftime("snap_%Y%m%d_%H%M%S.png"), snapped))
-	seconds = SpinBox(label="video (s)", value=10, min=1, max=60)
-	size = SpinBox(label="middle square (px)", value=640, min=128, max=990, step=64)
-	record = PushButton(text="Record fast video")
-	record.changed.connect(lambda: live.capture("vid_fast", time.strftime("video_%Y%m%d_%H%M%S.mjpeg"), snapped,
-												tsec=seconds.value, size=size.value))
-	fast = [seconds, size, record] if "vid_fast" in getattr(live.cam, "actions", {}) else []
+	video = []
+	if hasattr(live.cam, "video_modes"):
+		seconds = SpinBox(label="video (s)", value=3, min=1, max=60)
+		mode = ComboBox(label="video size", choices=list(live.cam.video_modes))
+		record = PushButton(text="Record video")
+		record.changed.connect(lambda: live.capture("vid_fast", time.strftime("video_%Y%m%d_%H%M%S.mjpeg"), snapped,
+													tsec=seconds.value, mode=mode.value))
+		video = [seconds, mode, record]
 
 	last = {"t": time.monotonic(), "cam": 0, "shown": 0}
 	def tick():
@@ -190,7 +192,7 @@ def _controls(live):
 	timer.timeout.connect(tick)
 	timer.start(1000)
 
-	box = Container(widgets=[rate, snap, *fast, snapped])
+	box = Container(widgets=[rate, snap, *video, snapped])
 	box._timer = timer   # keep it alive with the widget
 	return box
 
