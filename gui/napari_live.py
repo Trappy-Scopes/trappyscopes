@@ -30,10 +30,6 @@ os.environ.setdefault("QT_API", "pyqt6")
 ## for each query it does not know. Hide those; other Qt warnings still show.
 os.environ.setdefault("QT_LOGGING_RULES", "qt.accessibility.*=false")
 
-## Pi OS's desktop is Wayland: use it directly, X only as the fallback.
-if os.environ.get("WAYLAND_DISPLAY"):
-	os.environ.setdefault("QT_QPA_PLATFORM", "wayland;xcb")
-
 
 class LiveView:
 	"""A live image layer in a napari viewer, fed by cam.frames() in a worker thread."""
@@ -160,6 +156,10 @@ def _controls(live):
 def live(cam, viewer=None, max_fps=15):
 	"""Non-blocking: add a live view to `viewer` (a new one if None). Needs a running Qt loop."""
 	import napari
+	## picamera2 switches Qt to X when imported; napari's OpenGL crashes with
+	## that on a Wayland desktop (Pi OS), so switch back before opening a window.
+	if os.environ.get("WAYLAND_DISPLAY"):
+		os.environ["QT_QPA_PLATFORM"] = "wayland"
 	viewer = viewer or napari.Viewer(title=f"Trappy-Scopes live: {cam!r}")
 	return viewer, LiveView(cam, viewer, max_fps=max_fps)
 
