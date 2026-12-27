@@ -64,7 +64,7 @@ class LiveView:
 
 		@thread_worker
 		def stream():
-			sent, due = 0, 0.0
+			sent, due = self.stats["shown_n"], 0.0
 			for frame, meta in self._frames:
 				self.stats["cam_n"] += 1
 				now = time.monotonic()

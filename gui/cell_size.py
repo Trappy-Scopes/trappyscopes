@@ -114,19 +114,21 @@ def nearest_objective(magnification):
 
 ## ------------------------------- 2. cells -------------------------------
 
-def find_cells(img, um_px, most=100, cell_um=7.6):
-	"""Outline the cells in one image: (labels, areas in um2). See outline_cells()."""
-	labels, areas = np.zeros((1, *img.shape), int), []
-	for labels, areas, done, total in outline_cells([img], um_px, most, cell_um):
+def find_cells(img, um_px, most=100, cell_um=11):
+	"""Outline the cells in one image: (labels, areas in um2) of the good ones."""
+	labels, cells = np.zeros((1, *img.shape), int), []
+	for labels, cells, done, total in outline_cells([img], um_px, most, cell_um):
 		pass
-	return labels[0], np.array([area for view, area in areas])
+	good = [c for c in cells if not wrong(c, cells, cell_um)]
+	return np.where(np.isin(labels[0], [c["label"] for c in good]), labels[0], 0), np.array([c["area"] for c in good])
 
 
-def outline_cells(views, um_px, most=100, cell_um=7.6):
+def outline_cells(views, um_px, most=100, cell_um=11):
 	"""
 	Outline the cells in several images of the same size, with Cellpose (model cyto3).
-	A generator: after each spot it yields (labels, areas, spots done, spots in all).
-	labels is one stack for all views, areas a list of (view, um2); both keep growing.
+	A generator: after each spot it yields (labels, cells, spots done, spots in all).
+	labels is one stack for all views and cells a list of what measure_shape() returns,
+	plus the view and the label; both keep growing. Some are not cells: see wrong().
 
 	Cellpose is slow without a GPU, and most of an image is empty. So a quick search
 	for dark spots says where cells may be, and Cellpose gets one small piece of the
@@ -134,7 +136,8 @@ def outline_cells(views, um_px, most=100, cell_um=7.6):
 
 	most: at most this many spots are outlined, picked at random from all the views.
 	cell_um: rough cell diameter. Cellpose was trained on cells 30 pixels wide, so
-	the pieces are enlarged (or reduced) until the cells are.
+	the pieces are enlarged (or reduced) until the cells are. Too small a value makes
+	it cut cells in half.
 	"""
 	from scipy import ndimage as ndi
 
@@ -156,7 +159,7 @@ def outline_cells(views, um_px, most=100, cell_um=7.6):
 	labels = framed[:, reach:-reach, reach:-reach]
 	to_piece = (np.arange(-reach, reach + 1) * zoom + PIECE // 2).round().astype(int)
 	centre = slice(PIECE // 2 - 6, PIECE // 2 + 7)
-	areas = []
+	cells = []
 	for done, (number, found) in enumerate(_cellpose(pieces), 1):
 		middle = found[centre, centre]
 		if middle.any():
@@ -168,9 +171,43 @@ def outline_cells(views, um_px, most=100, cell_um=7.6):
 			drawn_before = (window[drawn] > 0).mean() > 0.3 if drawn.any() else True
 			empty = pieces[number][cell].mean() > -3 * noises[v]     # Cellpose outlines bits of background too
 			if not (cut_off or drawn_before or empty):
-				areas.append((v, cell.sum() * (um_px / zoom)**2))
-				window[drawn] = len(areas)
-		yield labels, areas, done, len(pieces)
+				window[drawn] = len(cells) + 1
+				cells.append({"view": v, "label": len(cells) + 1, **measure_shape(cell, pieces[number], um_px / zoom)})
+		yield labels, cells, done, len(pieces)
+
+
+def measure_shape(cell, piece, um_px):
+	"""Fit an ellipse to an outlined cell (scikit-image's regionprops: the ellipse with
+	the same second moments). Sizes in um; the area is the ellipse's."""
+	from scipy.ndimage import binary_dilation, binary_erosion, gaussian_gradient_magnitude
+	from skimage.draw import ellipse
+	from skimage.measure import regionprops
+	fit = regionprops(cell.astype(int))[0]
+	long, short = fit.axis_major_length, fit.axis_minor_length
+	oval = np.zeros_like(cell)
+	oval[ellipse(*fit.centroid, long / 2, short / 2, shape=cell.shape, rotation=fit.orientation)] = True
+	border = binary_dilation(cell, iterations=2) & ~binary_erosion(cell, iterations=2)
+	return {"area": np.pi / 4 * long * short * um_px**2, "length": long * um_px, "width": short * um_px,
+			"fit": (cell & oval).sum() / (cell | oval).sum(),                      # 1: a perfect ellipse
+			"sharpness": gaussian_gradient_magnitude(piece, 1.5)[border].mean()}   # low: out of focus
+
+
+def wrong(cell, cells, cell_um):
+	"""Why an outline is not a good cell, or "" if it is one."""
+	diameter = 2 * radii(cell["area"])
+	sharp = np.percentile([c["sharpness"] for c in cells], 90)
+	if not 0.5 * cell_um < diameter < 1.5 * cell_um:
+		return "size"
+	if cell["fit"] < 0.93:
+		return "shape"
+	if cell["sharpness"] < sharp / 2:
+		return "out of focus"
+	return ""
+
+
+def same_place(a, b):
+	"""True if two pictures show the same cells."""
+	return np.corrcoef(_flat(a).ravel(), _flat(b).ravel())[0, 1] > 0.5
 
 
 def _dark_spots(img, zoom):
@@ -239,7 +276,8 @@ def _outline_share(folder, first, every):
 	model = models.CellposeModel(gpu=core.use_gpu(), model_type="cyto3")
 	for number in range(first, len(pieces), every):
 		low, high = np.percentile(pieces[number], [1, 99])
-		labels = model.eval((pieces[number] - low) / (high - low), diameter=30, channels=[0, 0], normalize=False)[0]
+		labels = model.eval((pieces[number] - low) / (high - low), diameter=30, channels=[0, 0], normalize=False,
+							flow_threshold=0.1)[0]     # Cellpose's own check of each outline; its default, 0.4, lets debris in
 		np.save(f"{folder}/labels_{number}.npy", labels.astype(int))
 		print("done", number, flush=True)
 
@@ -291,10 +329,11 @@ class CellSizePanel:
 		self.live, self.viewer = live, live.viewer
 		_stop.clear()
 		self.views = []                        # captured pictures
-		self.cells = []                        # (view, area in um2) of each measured cell
+		self.cells = []                        # the good cells, see measure_shape()
 
 		self.width = FloatSpinBox(label="field width (um)", value=0, min=0, max=100000, step=1)
-		self.most = SpinBox(label="cells to measure", value=100, min=10, max=5000, step=50)
+		self.cell_um = FloatSpinBox(label="cell diameter (um)", value=11, min=1, max=200, step=1)
+		self.most = SpinBox(label="cells, all views together", value=100, min=10, max=5000, step=50)
 		self.text = Label(value="Focus on the hemocytometer grid, then 1.")
 		self.buttons = {}
 		for name, action in (("1. Read scale from grid", self.read_scale), ("2. Capture this view", self.capture),
@@ -304,7 +343,7 @@ class CellSizePanel:
 
 		read, capture, measure, *small = self.buttons.values()
 		row = Container(widgets=small, layout="horizontal", labels=False)
-		self.box = Container(widgets=[self.width, read, capture, self.most, measure, row, self.text])
+		self.box = Container(widgets=[self.width, read, capture, self.cell_um, self.most, measure, row, self.text])
 		self.figure = Figure(figsize=(3, 2.5), layout="constrained")
 		self.canvas = FigureCanvasQTAgg(self.figure)
 		self.canvas.setMinimumHeight(260)
@@ -362,8 +401,12 @@ class CellSizePanel:
 		self._run(analyse, show, "Reading the grid...")
 
 	def capture(self):
-		self.views.append(self._frame())
+		view = self._frame()
+		same = [str(n) for n, before in enumerate(self.views, 1) if same_place(view, before)]
+		self.views.append(view)
 		self.text.value = f"{len(self.views)} view{'s' * (len(self.views) > 1)} captured. Move on, or measure."
+		if same:
+			self.text.value += f"\nSame place as view {', '.join(same)}: its cells count again."
 
 	def measure(self):
 		"""Measure the cells in all captured views, or in the present one if there are none."""
@@ -374,34 +417,40 @@ class CellSizePanel:
 		if not self.views:
 			self.capture()
 		views = np.array(self.views)
-		um_px = self.width.value / views.shape[2]
+		um_px, cell_um = self.width.value / views.shape[2], self.cell_um.value
 		self._remove_layers()
 		self.viewer.add_image(views, name="views", contrast_limits=(0, 255))     # a slider goes through them
-		yellow = DirectLabelColormap(color_dict={None: "yellow", 0: "transparent"})
-		outlines = self.viewer.add_labels(np.zeros(views.shape, np.int32), name="cells", colormap=yellow, opacity=1)
+		yellow = {None: "yellow", 0: "transparent"}
+		outlines = self.viewer.add_labels(np.zeros(views.shape, np.int32), name="cells", colormap=DirectLabelColormap(color_dict=yellow), opacity=1)
 		outlines.contour = 2
 		self.viewer.dims.set_current_step(0, 0)
 
 		def analyse():
 			cells = []
-			for labels, cells, done, total in outline_cells(views, um_px, self.most.value):
+			for labels, cells, done, total in outline_cells(views, um_px, self.most.value, cell_um):
 				yield labels, len(cells), done, total
 			return cells
 
 		def progress(labels, found, done, total):
-			self.text.value = f"Cellpose: {done} of {total} spots, {found} cells"
+			self.text.value = f"Cellpose: {done} of {total} spots, {found} outlined"
 			if done % 5 == 0 or done == total:
 				outlines.data = labels
 
 		def show(cells):
-			self.cells = cells
+			## Turn the wrong outlines red, and leave them out.
+			reasons = [wrong(c, cells, cell_um) for c in cells]
+			red = {c["label"]: "red" for c, reason in zip(cells, reasons) if reason}
+			outlines.colormap = DirectLabelColormap(color_dict={**yellow, **red})
+			self.cells = [c for c, reason in zip(cells, reasons) if not reason]
 			self.show_distribution(um_px)
+			if red:
+				self.text.value += "\nleft out (red): " + ", ".join(f"{reasons.count(r)} {r}" for r in ("size", "shape", "out of focus") if r in reasons)
 
 		self._run(analyse, show, "Starting Cellpose...", progress)
 		self.buttons["Live"].enabled = True      # it goes on under the live view
 
 	def show_distribution(self, um_px=None):
-		areas = np.array([area for view, area in self.cells])
+		areas = np.array([c["area"] for c in self.cells])
 		self.figure.clear()
 		if len(areas) < 2:
 			self.text.value = f"{len(areas)} cells found."
@@ -446,9 +495,10 @@ class CellSizePanel:
 		name = time.strftime("cell_sizes_%Y%m%d_%H%M%S")
 		with open(name + ".csv", "w", newline="") as f:
 			table = csv.writer(f)
-			table.writerow(["view", "area_um2", "radius_um", "field_width_um"])
-			for view, area in self.cells:
-				table.writerow([view + 1, round(area, 3), round(radii(area), 3), self.width.value])
+			table.writerow(["view", "area_um2", "radius_um", "length_um", "width_um", "field_width_um"])
+			for c in self.cells:
+				sizes = (c["area"], radii(c["area"]), c["length"], c["width"])
+				table.writerow([c["view"] + 1, *(round(size, 3) for size in sizes), self.width.value])
 		io.imsave(name + ".tif", np.array(self.views), check_contrast=False)
 		self.figure.savefig(name + ".png", dpi=150)
 		self.text.value += f"\nsaved {os.path.abspath(name)}.csv"
