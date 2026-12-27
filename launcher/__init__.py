@@ -12,6 +12,12 @@ an experiment or runs a script itself -- see launcher/utilities/boot.py,
 the one place that responsibility passes to expenv.build() (what
 `python -i main.py` already does today).
 """
+import os
+
+## numpy's maths library keeps a thread on every core busy waiting for work: with
+## the live view open that took 3 of a Raspberry Pi's 4 cores, for nothing.
+## This has to be set before anything imports numpy.
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
 
 
 def fast_track():

@@ -367,6 +367,7 @@ class CellSizePanel:
 
 	def measure(self):
 		"""Measure the cells in all captured views, or in the present one if there are none."""
+		from napari.utils.colormaps import DirectLabelColormap
 		if not self.width.value:
 			self.text.value = "Read the scale first, or type the field width."
 			return
@@ -376,8 +377,9 @@ class CellSizePanel:
 		um_px = self.width.value / views.shape[2]
 		self._remove_layers()
 		self.viewer.add_image(views, name="views", contrast_limits=(0, 255))     # a slider goes through them
-		outlines = self.viewer.add_labels(np.zeros(views.shape, np.int32), name="cells")
-		outlines.contour = 1
+		yellow = DirectLabelColormap(color_dict={None: "yellow", 0: "transparent"})
+		outlines = self.viewer.add_labels(np.zeros(views.shape, np.int32), name="cells", colormap=yellow, opacity=1)
+		outlines.contour = 2
 		self.viewer.dims.set_current_step(0, 0)
 
 		def analyse():

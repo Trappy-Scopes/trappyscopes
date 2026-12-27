@@ -25,6 +25,8 @@ import time
 ## On a Pi the venv also sees apt's PyQt5 (picamera2's own preview uses it),
 ## and qtpy would pick it first. napari 0.10 needs Qt6.
 os.environ.setdefault("QT_API", "pyqt6")
+## One maths thread, for `python -m gui.napari_live`; see launcher/__init__.py.
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
 
 ## Pi OS's screen reader (Orca) queries every window, and Qt prints a warning
 ## for each query it does not know. Hide those; other Qt warnings still show.
