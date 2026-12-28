@@ -67,12 +67,8 @@ def create_exp():
 
 
 	# Protocol
-	os.makedirs("protocols", exist_ok=True)
-	p = Protocol("experiments/masterprotocols/masterprotocol_June26.md")
-	p.write("protocols/masterprotocol_June26.md")
-
-	p = Protocol("experiments/selectswimmers.md")
-	p.write("protocols/selectswimmers.md")
+	Protocol.add_to_experiment("experiments/masterprotocols/masterprotocol_Dec26.md",
+							   "experiments/selectswimmers.md")
 
  
 

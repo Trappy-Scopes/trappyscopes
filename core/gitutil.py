@@ -31,8 +31,21 @@ def ensure_cloned(url, path):
 	except (git.InvalidGitRepositoryError, git.NoSuchPathError):
 		parent = os.path.dirname(path.rstrip(os.sep)) or "."
 		os.makedirs(parent, exist_ok=True)
-		git.Repo.clone_from(url, path)
+		git.Repo.clone_from(url, path, env=_NETWORK_ENV)
 		return True
+
+
+## AI Generated, 2026-12: a scope without internet must get an error, not hang: no password prompt, and
+## give up when less than 1 kB/s arrives for 15 s.
+_NETWORK_ENV = {"GIT_TERMINAL_PROMPT": "0", "GIT_HTTP_LOW_SPEED_LIMIT": "1000", "GIT_HTTP_LOW_SPEED_TIME": "15"}
+
+
+def update_clone(path):
+	"""AI Generated, 2026-12 -- bring the clone at `path` up to its tracking branch, fast-forward only:
+	local commits or conflicting edits are never touched, git refuses instead. Raises on any failure."""
+	repo = git.Repo(os.path.expanduser(path))
+	with repo.git.custom_environment(**_NETWORK_ENV):
+		repo.git.pull("--ff-only", kill_after_timeout=60)
 
 
 def permalink_base(remote_url):

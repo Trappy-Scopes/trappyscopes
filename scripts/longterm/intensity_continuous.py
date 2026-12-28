@@ -167,13 +167,8 @@ def create_exp():
 
 	populate_exp()
 
-	os.makedirs("protocols", exist_ok=True)
-	for src in ("experiments/masterprotocols/masterprotocol_June26.md",
-				"experiments/selectswimmers.md"):
-		try:
-			Protocol(src).write(os.path.join("protocols", os.path.basename(src)))
-		except Exception as e:
-			print(Panel(f"[red]Protocol not loaded: {src}\n{e}", title="protocol"))
+	Protocol.add_to_experiment("experiments/masterprotocols/masterprotocol_Dec26.md",
+							   "experiments/selectswimmers.md")
 
 
 ## --------------------------------------------------------------------------
