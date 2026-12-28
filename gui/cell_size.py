@@ -12,13 +12,13 @@ distribution of their sizes. One narrow peak suggests a synchronised culture.
 3. summary(cells)            mean radius, polydispersity, number of peaks
 
 or, much faster, only the number of cells:
-   count_cells(views, um_px) without Cellpose, and density(...) in cells per mL
+   count_cells(views, um_px) without Cellpose, in the 1 mm square, and cells per mL
 
 save_grid(), save_sizes() and save_count() put the data in the folder of the open
 experiment, a figure of each step (gui/cell_plots.py) in its "analysis" folder, and the
 results in its measurement streams "cell_size" and "cell_counts". Without an open
-experiment nothing is saved. measure_files(files, field_um) does 2 and 3 on saved
-pictures, from the CLI.
+experiment nothing is saved. measure_files(files, field_um) and count_files(files,
+field_um) do the same with saved pictures, from the CLI.
 
 add_panel(live_view) puts all of it in a live view window; the start-up script
 scripts/external/cell_size_startup.py switches it on.
@@ -40,6 +40,8 @@ import numpy as np
 NO_EXPERIMENT = "NOT SAVED: no experiment is open. Press New experiment, then Save."
 
 FINE_UM, COARSE_UM = 50, 250                       # Neubauer improved line spacings
+SQUARE_UM = 1000                                   # the corner square: 4 x 4 coarse ones between triple lines
+SIZES = 0.4, 2.0                                   # cells are this many times the typical diameter
 OBJECTIVES = (4, 5, 10, 20, 32, 40, 60, 63, 100)   # what the measured magnification is matched to
 
 
@@ -52,6 +54,12 @@ def _flat(img):
 	img = img.astype(np.float32)
 	small = gaussian_filter(img[::4, ::4], min(img.shape) / 30 / 4)     # so wide a blur needs only every 4th pixel
 	return img - resize(small, img.shape, order=1)
+
+
+def grey(pictures):
+	"""Colour pictures as grey ones, for the analysis; grey ones stay as they are."""
+	pictures = np.asarray(pictures)
+	return pictures if pictures.shape[-1] != 3 else np.round(pictures @ [0.299, 0.587, 0.114]).astype(np.uint8)
 
 
 def _tilt(flat):
@@ -135,6 +143,55 @@ def read_grid(img):
 	return {"um_px": FINE_UM / longest["slope"], "tilt": tilt, "gaps": size, "axes": fitted}
 
 
+def find_square(img, um_px):
+	"""
+	Where the 1 mm corner square of the hemocytometer is in `img`, as a mask, even if part
+	of it is outside the picture. Its borders are triple lines, about three times as
+	bright as the three single lines between them, one every 250 um.
+	"""
+	from scipy.ndimage import rotate
+	flat = _flat(img)
+	tilt = _tilt(flat)
+	upright = rotate(flat, tilt, reshape=False, order=1)
+	x, y = (_square_start(upright.mean(axis=axis), um_px) for axis in (0, 1))
+
+	## The mask is made in the picture itself: turn its pixels upright, by the tilt.
+	height, width = img.shape
+	down, along = np.mgrid[:height, :width]
+	down, along = down - (height - 1) / 2, along - (width - 1) / 2
+	cos, sin = np.cos(np.radians(tilt)), np.sin(np.radians(tilt))
+	column = (cos * along + sin * down + (width - 1) / 2) * um_px
+	row = (cos * down - sin * along + (height - 1) / 2) * um_px
+	return (column > x) & (column < x + SQUARE_UM) & (row > y) & (row < y + SQUARE_UM)
+
+
+def _square_start(profile, um_px):
+	"""Start of the corner square along one direction, in um; below 0 if it is cut off."""
+	peaks = _line_positions(profile)
+	groups = np.split(peaks, np.where(np.diff(peaks) * um_px > FINE_UM / 2)[0] + 1)
+	lines = np.array([group.mean() for group in groups]) * um_px
+	end, reach = len(profile) * um_px, 12                          # um; half the width of a triple line
+	above = profile - np.median(profile)
+	light = np.array([above[max(round((line - reach) / um_px), 0):round((line + reach) / um_px) + 1].sum() for line in lines])
+	triple = light > 1.7 * np.median(light)
+
+	def fits(start):
+		"""Is every line where it should be, triple or single, and is there no other?"""
+		for number in range(5):
+			line = start + number * COARSE_UM
+			if reach < line < end - reach:                         # in the picture
+				off = np.abs(lines - line)
+				if off.min() > 8 or triple[off.argmin()] != (number in (0, 4)):
+					return False
+		inside = lines[(lines > start + reach) & (lines < start + SQUARE_UM - reach)]
+		return len(inside) >= 2 and np.abs((inside - start + 25) % COARSE_UM - 25).max() < 9
+
+	starts = [start for start in np.subtract.outer(lines, COARSE_UM * np.arange(5)).ravel() if fits(start)]
+	if not starts:
+		raise ValueError("the 1 mm square of the grid was not found")
+	return max(starts, key=lambda start: min(start + SQUARE_UM, end) - max(start, 0))
+
+
 def nearest_objective(magnification):
 	return min(OBJECTIVES, key=lambda m: abs(np.log(m / magnification)))
 
@@ -159,7 +216,7 @@ def outline_cells(views, um_px, most=100, cell_um=11):
 
 	Cellpose is slow without a GPU, and most of an image is empty. So a quick search
 	for dark spots says where cells may be, and Cellpose gets one small piece of the
-	image around each: ~1.5 s per cell on a Raspberry Pi 4, whatever the field.
+	image around each: ~1 s per cell on a Raspberry Pi 4, whatever the field.
 
 	most: at most this many spots are outlined, picked at random from all the views.
 	cell_um: rough cell diameter. Cellpose was trained on cells 30 pixels wide, so
@@ -167,8 +224,8 @@ def outline_cells(views, um_px, most=100, cell_um=11):
 	it cut cells in half.
 	"""
 	zoom = 30 * um_px / cell_um
-	views, noises, spots, _ = zip(*(_dark_spots(view, zoom) for view in views))
-	spots = [(v, y, x) for v, found in enumerate(spots) for y, x in found]
+	spots = [(v, c["y"], c["x"]) for v, (sharp, _) in enumerate(_search(views, um_px, cell_um)) for c in sharp]
+	views, noises = zip(*(_without_lines(view) for view in views))
 	spots = np.random.default_rng(0).permutation(spots)[:most]
 
 	pieces = _pieces(views, spots, zoom)
@@ -226,7 +283,7 @@ def wrong(cell, cells, cell_um):
 	"""Why an outline is not a good cell, or "" if it is one."""
 	diameter = 2 * radii(cell["area"])
 	sharp = np.percentile([c["sharpness"] for c in cells], 90)
-	if not 0.5 * cell_um < diameter < 1.5 * cell_um:
+	if not SIZES[0] * cell_um < diameter < SIZES[1] * cell_um:
 		return "size"
 	if cell["fit"] < 0.93:
 		return "shape"
@@ -247,27 +304,73 @@ def same_place(a, b):
 	return np.corrcoef(_flat(a[::4, ::4]).ravel(), _flat(b[::4, ::4]).ravel())[0, 1] > 0.25
 
 
-def _dark_spots(img, zoom):
-	"""The quick search: (image with an even background and no bright lines, its
-	noise, the dark spots in it as rows of y, x, those skipped because they are blurred)."""
-	from scipy.ndimage import gaussian_filter, gaussian_gradient_magnitude, maximum_filter
+def _without_lines(img):
+	"""(the image with an even background and no bright lines, its noise)"""
+	without = img.astype(np.float32)
+	for _ in range(3):                             # again without the lines: they brighten the background next to them
+		flat = _flat(without)
+		noise = 1.48 * np.median(np.abs(flat - np.median(flat)))
+		without = without - np.maximum(flat - 4 * noise, 0)
+	return np.minimum(flat, 4 * noise), noise
+
+
+def find_spots(img, um_px, cell_um=11):
+	"""
+	Every dark spot in an image, as a dict with y, x, area, fit, sharpness and "why" it
+	is not a cell ("" if it is one). Sharp cells are not dark spots but rings, or two dark
+	arcs with bright tips, so small gaps are closed and rings filled first. Touching
+	cells are split (watershed). All steps are scikit-image's or scipy's own.
+	"""
+	from scipy import ndimage as ndi
 	from skimage.feature import peak_local_max
-	flat = _flat(img)
-	noise = 1.48 * np.median(np.abs(flat - np.median(flat)))
-	flat = np.minimum(flat, 4 * noise)
-	darkness = gaussian_filter(-flat, 6 / zoom)
-	spots = peak_local_max(darkness, min_distance=max(1, round(12 / zoom)), threshold_abs=5 * noise, exclude_border=False)
-	skipped = spots[:0]
-	if len(spots):
-		## Drop faint smudges: cells are at least half as dark as the darkest spots.
-		dark = darkness[tuple(spots.T)]
-		spots = spots[dark > np.percentile(dark, 90) / 2]
-		## And blurred ones, which wrong() would leave out later anyway.
-		edges = maximum_filter(gaussian_gradient_magnitude(flat, 1.5 / zoom), size=2 * round(20 / zoom) + 1)
-		sharp = edges[tuple(spots.T)]
-		blurred = sharp <= 0.4 * np.percentile(sharp, 90)
-		spots, skipped = spots[~blurred], spots[blurred]
-	return flat, noise, spots, skipped
+	from skimage.measure import label, regionprops
+	from skimage.morphology import disk
+	from skimage.segmentation import watershed
+	pixels = lambda um: max(round(um / um_px), 1)
+	flat, _ = _without_lines(img)
+	background = np.maximum(np.median(img), 1)
+	darkness = -100 * flat / background                                   # % of the background
+	closed = ndi.grey_closing(ndi.gaussian_filter(darkness, 0.6), footprint=disk(pixels(1.9)))
+	dark = ndi.binary_opening(ndi.binary_fill_holes(closed > 15), disk(1))
+	lumps = label(dark)
+	smooth = ndi.gaussian_filter(closed, 1.9 / um_px)
+	peaks = peak_local_max(smooth, min_distance=pixels(3.8), labels=lumps, exclude_border=False)
+	seeds = np.zeros(img.shape, int)
+	seeds[tuple(peaks.T)] = np.arange(1, len(peaks) + 1)
+	edges = ndi.gaussian_gradient_magnitude(flat, 1.4 / um_px)
+
+	small, large = SIZES[0] * cell_um, SIZES[1] * cell_um
+	lump_area = np.bincount(lumps.ravel()) * um_px**2
+	spots = []
+	for spot in regionprops(watershed(-smooth, seeds, mask=dark), intensity_image=np.dstack([darkness, edges])):
+		area, (y, x) = spot.area * um_px**2, spot.centroid
+		if area < 12:                                                    # um2: specks and noise
+			continue
+		values = spot.image_intensity[spot.image]
+		if not small < 2 * radii(area) < large:
+			why = "size"
+		elif lump_area[lumps[tuple(spot.coords[0])]] > np.pi / 4 * large**2:
+			why = "lump"                                                 # a piece of something much larger than a cell
+		elif spot.solidity < 0.86 or spot.axis_minor_length < 0.4 * spot.axis_major_length:
+			why = "shape"
+		elif np.percentile(values[:, 0], 80) < 30:
+			why = "faint"
+		else:
+			why = ""
+		spots.append({"y": int(y), "x": int(x), "area": float(area), "fit": float(spot.solidity),
+					  "sharpness": float(np.percentile(values[:, 1], 90)), "why": why})
+	return spots
+
+
+def split_blurred(cells):
+	"""(the sharp ones, the blurred ones) of find_spots(). Sizes need sharp cells."""
+	limit = 0.4 * np.percentile([c["sharpness"] for c in cells], 90) if cells else 0
+	return [c for c in cells if c["sharpness"] > limit], [c for c in cells if c["sharpness"] <= limit]
+
+
+def _search(views, um_px, cell_um):
+	"""What Cellpose gets from each view, (sharp cells, blurred ones it is spared)."""
+	return [split_blurred([c for c in find_spots(view, um_px, cell_um) if not c["why"]]) for view in views]
 
 
 PIECE = 96           # pixels; a cell is ~30 wide in it. Smaller is faster, but 64 loses cells
@@ -327,56 +430,41 @@ def _outline_share(folder, first, every):
 
 ## ------------------------------- fast count -------------------------------
 
-def count_cells(views, um_px, cell_um=11):
+def count_cells(views, um_px, cell_um=11, df=1):
 	"""
-	Count the cells in several images, without Cellpose: under a second per image.
-	Returns (cells, left out), lists like those of outline_cells(); the ones left out
-	say "why". A cell is a dark spot of the right size with the shape of an ellipse.
-	Unlike for the sizes, it may be out of focus: it is still a cell in the volume.
+	Count the cells in the 1 mm corner square of the hemocytometer, without Cellpose.
+	Unlike for the sizes, a cell may be out of focus: it is still in the volume.
+
+	A view rarely shows the whole square, but how much it shows is known from the grid:
+	    count for the whole square = cells seen / visible part of its 1 mm2
+	    cells per mL = mean count x 10000 x df        (chamber 0.1 mm deep, df: dilution)
+	the formula of scripts/growthexps/cellcounting.py. Views without a readable square
+	are left out. Returns a dict: counts (whole squares), seen, visible (mm2 per view),
+	density, error, df, spots (of find_spots(), with their view) and squares (masks).
 	"""
-	from scipy import ndimage as ndi
-	zoom = 30 * um_px / cell_um
-	flats, _, sharp, blurred = zip(*(_dark_spots(view, zoom) for view in views))
-	spots = [(v, y, x) for v in range(len(views)) for y, x in (*sharp[v], *blurred[v])]
-	middle = slice(PIECE // 2 - 8, PIECE // 2 + 9)
-	cells, left_out = [], []
-	outlined = []                          # centres of all outlines so far
-	for (v, y, x), piece in zip(spots, _pieces(flats, spots, zoom)):
-		piece = ndi.gaussian_filter(piece, 1.5)
-		dark = piece < 0.3 * np.percentile(piece[middle, middle], 10)      # 30 % as dark as the spot
-		cell = _part_in(ndi.binary_opening(ndi.binary_fill_holes(_part_in(dark, middle)), iterations=3))
-		found = {"view": v, "y": int(y), "x": int(x), "why": "shape"}
-		if cell.any():
-			## Two spots can lie in one cell: count its outline only once.
-			y, x = np.array([y, x]) + (np.array(ndi.center_of_mass(cell)) - PIECE // 2) / zoom
-			if any(v == v2 and np.hypot(y - y2, x - x2) * um_px < cell_um / 2 for v2, y2, x2 in outlined):
-				continue
-			outlined.append((v, y, x))
-			found.update(y=int(y), x=int(x))
-			found.update(measure_shape(cell, piece, um_px / zoom))
-			if not 0.6 * cell_um < 2 * radii(found["area"]) < 1.5 * cell_um:
-				found["why"] = "size"
-			elif found["fit"] >= 0.93:             # cells 0.95 and up, unless a grid line cuts them; debris ~0.90
-				found["why"] = ""
-		(left_out if found["why"] else cells).append(found)
-	return cells, left_out
+	squares, visible, spots = [], [], []
+	for v, view in enumerate(views):
+		try:
+			square = find_square(view, um_px)
+		except ValueError:
+			square = np.zeros(view.shape, bool)
+		squares.append(square)
+		visible.append(float(square.sum() * um_px**2 / 1e6))
+		for spot in find_spots(view, um_px, cell_um):
+			if not square[spot["y"], spot["x"]]:
+				spot["why"] = "outside"
+			spots.append({"view": v, **spot})
+	seen = [sum(s["view"] == v and not s["why"] for s in spots) for v in range(len(views))]
+	counts = np.array([n / area for n, area in zip(seen, visible) if area])
+	if not len(counts):
+		raise ValueError("No view shows the 1 mm square of the grid: put a corner square (4 x 4) in view, in focus.")
 
-
-def _part_in(mask, middle=slice(None)):
-	"""The connected part of a mask that covers most of its middle."""
-	from skimage.measure import label
-	parts = label(mask)
-	seen = parts[middle, middle]
-	return parts == np.bincount(seen[seen > 0]).argmax() if seen.any() else np.zeros_like(mask)
-
-
-def density(counts, view_shape, um_px, df=1):
-	"""{counts, area_mm2, df, density, error}. Cells per mL from the counts of several
-	views, in a chamber 0.1 mm deep; df is the dilution factor of the sample. Same formula
-	as scripts/growthexps/cellcounting.py, for the area of a view instead of 1 mm2."""
-	area_mm2 = view_shape[0] * view_shape[1] * um_px**2 / 1e6
-	return {"counts": counts, "area_mm2": area_mm2, "df": df, "density": float(np.mean(counts) / area_mm2 * 1e4 * df),
-			"error": 1 / np.sqrt(max(sum(counts), 1))}
+	## The error: from the number of cells, or from how much the views differ if that is more.
+	error = 1 / np.sqrt(max(sum(seen), 1))
+	if len(counts) > 1 and counts.any():
+		error = max(error, counts.std(ddof=1) / np.sqrt(len(counts)) / counts.mean())
+	return {"counts": [round(float(n), 1) for n in counts], "seen": seen, "visible": visible, "df": df,
+			"density": float(counts.mean() * 1e4 * df), "error": float(error), "spots": spots, "squares": squares}
 
 
 ## ------------------------------- 3. distribution -------------------------------
@@ -404,6 +492,14 @@ def summary(cells):
 		density = gaussian_kde(x)(np.linspace(x.min() - 0.25, x.max() + 0.25, 400))
 		out["peaks"] = len(find_peaks(density, prominence=0.15 * density.max())[0])
 	return out
+
+
+def describe_count(result):
+	unread = [str(v) for v, area in enumerate(result["visible"], 1) if not area]
+	return (f"seen {' + '.join(map(str, result['seen']))} = {sum(result['seen'])} cells\n"
+			f"in {sum(result['visible']):.2f} of {len(result['counts'])} squares: {np.mean(result['counts']):.0f} per square\n"
+			f"{result['density']:.2e} cells/mL \u00b1 {result['error']:.0%}, dilution x{result['df']:g}"
+			+ (f"\nno grid square found in view {', '.join(unread)}: not used" if unread else ""))
 
 
 def describe(cells, left_out):
@@ -440,17 +536,20 @@ def _save_figure(name, draw, *args):
 	figure.savefig(_experiment().newfile(f"analysis/{name}_{time.strftime('%H%M%S')}.png", attribs={}, eid=False), dpi=110)
 
 
-def _save_data(name, views, rows):
-	"""The table (a list of dicts) as .csv and the views as .tif. Returns the csv's name."""
+def _save_data(name, pictures, rows):
+	"""The table (a list of dicts) as .csv and the pictures as .tif, one page each.
+	Returns the csv's name."""
 	import csv
-	from skimage import io
+	import tifffile
 	exp, name = _experiment(), f"{name}_{time.strftime('%Y%m%d_%H%M%S')}"
 	table_file = exp.newfile(name + ".csv", attribs={})
 	with open(table_file, "w", newline="") as f:
 		table = csv.DictWriter(f, list(rows[0]) if rows else ["view"])
 		table.writeheader()
 		table.writerows(rows)
-	io.imsave(exp.newfile(name + ".tif", attribs={}), np.array(views), check_contrast=False)
+	pictures = np.asarray(pictures)
+	## Say what it is: tifffile would take 3 or 4 grey pictures for one in colour.
+	tifffile.imwrite(exp.newfile(name + ".tif", attribs={}), pictures, photometric="rgb" if pictures.shape[-1] == 3 else "minisblack")
 	return os.path.basename(table_file)
 
 
@@ -473,17 +572,18 @@ def save_grid(img, grid, sensor_um=None):
 	_save_figure("1_scale_from_grid", cell_plots.grid_figure, img, grid, sensor_um)
 
 
-def save_sizes(views, cells, field_um, cell_um, most, sample=""):
+def save_sizes(pictures, cells, field_um, cell_um, most, sample=""):
 	"""Steps 2 and 3: cells is all that outline_cells() found."""
 	from gui import cell_plots
+	views = grey(pictures)
 	good, left_out = sort_out(cells, cell_um)
 	um_px = field_um / views[0].shape[1]
 	zoom = 30 * um_px / cell_um
-	file = _save_data("cell_sizes", views, [
+	file = _save_data("cell_sizes", pictures, [
 		{"view": c["view"] + 1, "y": c["y"], "x": c["x"], "left_out": left_out.get(c["label"], ""), "area_um2": round(c["area"], 3),
 		 "radius_um": round(c["width"] / 2, 3), "length_um": round(c["length"], 3), "width_um": round(c["width"], 3),
 		 "field_width_um": field_um} for c in cells])
-	_save_figure("2_spots_crops_cells", cell_plots.steps_figure, views, [_dark_spots(view, zoom)[2:] for view in views],
+	_save_figure("2_spots_crops_cells", cell_plots.steps_figure, views, _search(views, um_px, cell_um),
 				 cells, left_out, PIECE / zoom, most)
 	if len(good) > 1:
 		s = summary(good)
@@ -496,16 +596,17 @@ def save_sizes(views, cells, field_um, cell_um, most, sample=""):
 	return file
 
 
-def save_count(views, cells, left_out, result, sample=""):
-	"""The fast count. The stream is the "cell_counts" of scripts/growthexps/cellcounting.py."""
+def save_count(pictures, result, sample=""):
+	"""The fast count. The stream is the "cell_counts" of scripts/growthexps/cellcounting.py:
+	its counts are for whole 1 mm squares, seen is what was counted."""
 	from gui import cell_plots
-	file = _save_data("cell_counts", views, [
-		{"view": c["view"] + 1, "y": c["y"], "x": c["x"], "left_out": c["why"], "area_um2": round(c.get("area", 0), 3),
-		 "ellipse_fit": round(c.get("fit", 0), 3)} for c in (*cells, *left_out)])
-	_save_figure("cell_count", cell_plots.count_figure, views, cells, left_out, result)
-	stream = _stream("cell_counts", ["counts"], ["df", "density", "label", "sep", "mutant", "condition", "area_mm2", "left_out", "file"])
-	stream(counts=list(result["counts"]), df=float(result["df"]), density=float(result["density"]), label=sample,
-		   sep=None, mutant=None, condition=None, area_mm2=float(result["area_mm2"]), left_out=len(left_out), file=file)
+	file = _save_data("cell_counts", pictures, [
+		{"view": s["view"] + 1, "y": s["y"], "x": s["x"], "left_out": s["why"], "area_um2": round(s["area"], 3),
+		 "solidity": round(s["fit"], 3)} for s in result["spots"]])
+	_save_figure("cell_count", cell_plots.count_figure, grey(pictures), result)
+	stream = _stream("cell_counts", ["counts"], ["df", "density", "label", "sep", "mutant", "condition", "error", "seen", "visible_mm2", "file"])
+	stream(counts=result["counts"], df=float(result["df"]), density=result["density"], label=sample, sep=None, mutant=None,
+		   condition=None, error=result["error"], seen=result["seen"], visible_mm2=result["visible"], file=file)
 	return file
 
 
@@ -518,22 +619,39 @@ def send(exp):
 	return f"Experiment {exp.eid} closed.\nOn the file server: all {len(ok)} files and folders."
 
 
+def read_pictures(files):
+	"""All pictures in the files, .tif stacks of the panel or .png snaps, as one stack."""
+	import tifffile
+	from skimage import io
+	pictures = []
+	for file in map(os.path.expanduser, files):
+		picture = tifffile.imread(file) if file.endswith(".tif") else io.imread(file)
+		pictures += [picture] if picture.ndim == 2 or picture.ndim == 3 and picture.shape[-1] == 3 else list(picture)
+	return np.array(pictures)
+
+
+def count_files(files, field_um, cell_um=11, df=1, sample=""):
+	"""Count the cells in saved pictures, save the result in the open experiment and return it."""
+	_experiment()
+	pictures = read_pictures(files)
+	result = count_cells(grey(pictures), field_um / pictures.shape[2], cell_um, df)
+	print(describe_count(result))
+	print("saved", save_count(pictures, result, sample))
+	return result
+
+
 def measure_files(files, field_um, most=1000, cell_um=11):
 	"""Measure saved pictures (.tif stacks of the panel, or snaps) of the same field
 	width, save the result in the open experiment and return the good cells."""
-	from skimage import io
 	_experiment()
-	views = []
-	for file in files:
-		picture = io.imread(os.path.expanduser(file))
-		grey = picture[..., 0] if picture.shape[-1] == 3 else picture
-		views += list(grey if grey.ndim == 3 else [grey])
+	pictures = read_pictures(files)
+	views = grey(pictures)
 	cells = []
 	for labels, cells, done, total in outline_cells(views, field_um / views[0].shape[1], most, cell_um):
 		print(f"\rCellpose: {done} of {total} spots", end="", flush=True)
 	good, left_out = sort_out(cells, cell_um)
 	print("\n" + describe(good, left_out))
-	print("saved", save_sizes(views, cells, field_um, cell_um, most))
+	print("saved", save_sizes(pictures, cells, field_um, cell_um, most))
 	return good
 
 
@@ -675,8 +793,7 @@ class CellSizePanel:
 
 	def _frame(self):
 		"""A grey copy of the live picture as it is now."""
-		frame = np.array(self.live.layer.data)
-		return frame[..., 0] if frame.ndim == 3 else frame
+		return grey(np.array(self.live.layer.data))
 
 	def read_scale(self):
 		frame = self._frame()
@@ -700,10 +817,10 @@ class CellSizePanel:
 		self._run(analyse, show, "Reading the grid...")
 
 	def capture(self):
-		view = self._frame()
+		view = self.live.cam.colour()
 		if self.views_done:                    # measured or counted already: this starts a new set
 			self.views, self.views_done = [], False
-		same = [n for n, before in enumerate(self.views) if same_place(view, before)]
+		same = [n for n, before in enumerate(self.views) if same_place(grey(view), grey(before))]
 		if same:
 			self.views[same[0]] = view
 			self.text.value = f"Same place as view {same[0] + 1}: replaced it.\n"
@@ -718,11 +835,12 @@ class CellSizePanel:
 		if not self.width.value:
 			self.text.value = "Read the scale first, or type the field width."
 			return
-		views = np.array(self.views or [self._frame()])
+		pictures = np.array(self.views or [self.live.cam.colour()])
+		views = grey(pictures)
 		self.views_done = True
 		um_px, cell_um, most = self.width.value / views.shape[2], self.cell_um.value, self.most.value
 		self._remove_layers()
-		self.viewer.add_image(views, name="views", contrast_limits=(0, 255))     # a slider goes through them
+		self.viewer.add_image(pictures, name="views", rgb=pictures.shape[-1] == 3)     # a slider goes through them
 		yellow = {None: "yellow", 0: "transparent"}
 		outlines = self.viewer.add_labels(np.zeros(views.shape, np.int32), name="cells", colormap=DirectLabelColormap(color_dict=yellow), opacity=1)
 		outlines.contour = 2
@@ -748,7 +866,7 @@ class CellSizePanel:
 			if len(good) > 1:
 				cell_plots.histograms(self.figure.subplots(2, 1), good)
 			self.canvas.draw_idle()
-			self._save(save_sizes, views, cells, self.width.value, cell_um, most, self.sample.value)
+			self._save(save_sizes, pictures, cells, self.width.value, cell_um, most, self.sample.value)
 
 		self._run(analyse, show, "Starting Cellpose...", progress)
 		self.buttons["Live"].enabled = True      # it goes on under the live view
@@ -758,38 +876,38 @@ class CellSizePanel:
 		if not self.width.value:
 			self.text.value = "Read the scale first, or type the field width."
 			return
-		views = np.array(self.views or [self._frame()])
+		pictures = np.array(self.views or [self.live.cam.colour()])
+		views = grey(pictures)
 		self.views_done = True
 		um_px, cell_um, df = self.width.value / views.shape[2], self.cell_um.value, self.df.value
 
 		def show(result):
-			cells, left_out = result
-			counts = [sum(c["view"] == v for c in cells) for v in range(len(views))]
-			result = density(counts, views.shape[1:], um_px, df)
 			self._remove_layers()
-			self.viewer.add_image(views, name="views", contrast_limits=(0, 255))     # a slider goes through them
-			for name, spots, colour in (("left out", left_out, "red"), ("cells", cells, "yellow")):
-				self.viewer.add_points(np.array([(c["view"], c["y"], c["x"]) for c in spots]).reshape(-1, 3), name=name,
+			self.viewer.add_image(pictures, name="views", rgb=pictures.shape[-1] == 3)     # a slider goes through them
+			square = self.viewer.add_labels(np.array(result["squares"], np.uint8), name="square", opacity=1)
+			square.contour = 3
+			inside = [s for s in result["spots"] if s["why"] != "outside"]
+			for name, spots, colour in (("left out", [s for s in inside if s["why"]], "red"), ("cells", [s for s in inside if not s["why"]], "yellow")):
+				self.viewer.add_points(np.array([(s["view"], s["y"], s["x"]) for s in spots]).reshape(-1, 3), name=name,
 									   size=2 * cell_um / um_px, face_color="transparent", border_color=colour)
 			self.viewer.dims.set_current_step(0, 0)
-			self.text.value = (f"{' + '.join(map(str, counts))} = {sum(counts)} cells\n"
-							   f"{result['density']:.2e} cells/mL \u00b1 {result['error']:.0%}, dilution x{df:g}\nleft out (red): {len(left_out)}")
+			self.text.value = describe_count(result)
 			self.figure.clear()
 			ax = self.figure.add_subplot()
-			ax.bar(range(1, len(counts) + 1), counts, color="#5ec9b3")
-			ax.set(xlabel="view", ylabel="cells", xticks=range(1, len(counts) + 1))
+			ax.bar([str(v) for v, area in enumerate(result["visible"], 1) if area], result["counts"], color="#5ec9b3")
+			ax.set(xlabel="view", ylabel="cells per 1 mm\u00b2 square")
 			self.canvas.draw_idle()
-			self._save(save_count, views, cells, left_out, result, self.sample.value)
-		self._run(lambda: count_cells(views, um_px, cell_um), show, "Counting...")
+			self._save(save_count, pictures, result, self.sample.value)
+		self._run(lambda: count_cells(views, um_px, cell_um, df), show, "Counting...")
 
 	def back_to_live(self):
 		"""Hide the captured views; the eye icons in the layer list bring them back."""
-		for name in ("views", "left out", "cells"):
+		for name in ("views", "square", "left out", "cells"):
 			if name in self.viewer.layers:
 				self.viewer.layers[name].visible = False
 
 	def _remove_layers(self):
-		for name in ("views", "left out", "cells"):
+		for name in ("views", "square", "left out", "cells"):
 			if name in self.viewer.layers:
 				self.viewer.layers.remove(name)
 

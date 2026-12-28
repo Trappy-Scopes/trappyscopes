@@ -89,6 +89,12 @@ class Camera(Detector):
 		self._end_stream()
 		return frame
 
+	def colour(self):
+		"""The newest frame as an H x W x 3 RGB array, grey if the driver has no colour."""
+		import numpy as np
+		frame = self.snap()
+		return frame if frame.ndim == 3 else np.dstack([frame] * 3)
+
 	def frames(self, tsec=None, n=None):
 		"""
 		Yield (frame, meta) until `tsec` seconds or `n` frames have passed, stop()

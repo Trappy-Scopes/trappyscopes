@@ -75,7 +75,7 @@ def grid_figure(figure, img, grid, sensor_um=None):
 
 
 def steps_figure(figure, views, searches, cells, left_out, crop_px, most):
-	"""searches: what the quick search found in each view, (spots, skipped) as rows of y, x."""
+	"""searches: what the quick search found in each view, (sharp cells, blurred ones)."""
 	from matplotlib.patches import Rectangle
 	figure.set_size_inches(15, 5 * len(views) * views[0].shape[0] / views[0].shape[1] + 0.5)
 	crops = sum(len(spots) for spots, skipped in searches)
@@ -88,12 +88,12 @@ def steps_figure(figure, views, searches, cells, left_out, crop_px, most):
 		show(row[0], views[v], f"View {v + 1}.  1. Quick search: {len(spots) + len(skipped)} dark spots")
 		show(row[1], views[v], f"2. {len(spots)} crops for Cellpose, {len(skipped)} blurred ones skipped")
 		show(row[2], views[v], f"3. {len(good)} good cells, {len(bad)} left out")
-		for y, x in (*spots, *skipped):
-			row[0].plot(x, y, "o", mfc="none", color=KEPT, ms=7)
-		for y, x in spots:
-			row[1].add_patch(Rectangle((x - crop_px / 2, y - crop_px / 2), crop_px, crop_px, fill=False, ec=CROP))
-		for y, x in skipped:
-			row[1].plot(x, y, "x", color=LEFT_OUT, ms=6)
+		for c in (*spots, *skipped):
+			row[0].plot(c["x"], c["y"], "o", mfc="none", color=KEPT, ms=7)
+		for c in spots:
+			row[1].add_patch(Rectangle((c["x"] - crop_px / 2, c["y"] - crop_px / 2), crop_px, crop_px, fill=False, ec=CROP))
+		for c in skipped:
+			row[1].plot(c["x"], c["y"], "x", color=LEFT_OUT, ms=6)
 		for c in good:
 			row[2].plot(c["x"], c["y"], "o", mfc="none", color=KEPT, ms=8)
 		for c in bad:
@@ -126,24 +126,27 @@ def sizes_figure(figure, cells, summary, left_out, field_um, um_px):
 		f"peaks in the distribution: {s['peaks'] if s['peaks'] is not None else 'needs 50 cells or more'}"))
 
 
-def count_figure(figure, views, cells, left_out, result):
+def count_figure(figure, views, result):
+	"""result: what cell_size.count_cells() returns."""
+	r = result
 	columns = min(len(views), 2)
 	rows = -(-len(views) // columns)
-	figure.set_size_inches(15, 6.5 * rows * views[0].shape[0] / views[0].shape[1] * 4 / 3 / columns * 2 / 1.5 + 1.8)
+	figure.set_size_inches(15, 15 / columns * rows * views[0].shape[0] / views[0].shape[1] + 1.2)
 	pictures = figure.subplots(rows, columns, squeeze=False).ravel()
 	for ax in pictures[len(views):]:
 		ax.axis("off")
 	for v, (ax, view) in enumerate(zip(pictures, views)):
-		show(ax, view, f"View {v + 1}: {result['counts'][v]} cells")
-		for c in cells:
-			if c["view"] == v:
-				ax.plot(c["x"], c["y"], "o", mfc="none", color=KEPT, ms=8)
-		for c in left_out:
-			if c["view"] == v:
-				ax.plot(c["x"], c["y"], "x", color=LEFT_OUT, ms=6)
-				ax.annotate(c["why"], (c["x"], c["y"]), (6, 0), textcoords="offset points", color=LEFT_OUT, fontsize=7, annotation_clip=True, clip_on=True)
-	r = result
+		seen, visible = r["seen"][v], r["visible"][v]
+		show(ax, view, f"View {v + 1}: {seen} cells / {visible:.3f} mm\u00b2 visible = {seen / visible:.0f} per square" if visible
+			 else f"View {v + 1}: no grid square found, not used")
+		if visible:
+			ax.contour(r["squares"][v], [0.5], colors=LINE, linewidths=2)
+		for s in r["spots"]:
+			if s["view"] == v and s["why"] != "outside":
+				ax.plot(s["x"], s["y"], "x" if s["why"] else "o", mfc="none", color=LEFT_OUT if s["why"] else KEPT, ms=6)
+				if s["why"]:
+					ax.annotate(s["why"], (s["x"], s["y"]), (5, 0), textcoords="offset points", color=LEFT_OUT, fontsize=6, annotation_clip=True, clip_on=True)
 	figure.suptitle(fontsize=11, x=0.01, ha="left", t=(
-		f"counts {' + '.join(map(str, r['counts']))} = {sum(r['counts'])}        mean {np.mean(r['counts']):.1f} per view of {r['area_mm2']:.3f} mm\u00b2\n"
-		f"density = mean / area / 0.1 mm depth x 1000 mm\u00b3 per mL x dilution {r['df']:g}  =  {r['density']:.2e} cells per mL\n"
-		f"counting error 1 / sqrt({sum(r['counts'])}) = {r['error']:.0%}"))
+		f"Cells in the 1 mm\u00b2 corner square (pink), corrected for the part outside the picture:  count = seen / visible area\n"
+		f"counts {', '.join(f'{n:.0f}' for n in r['counts'])}: mean {np.mean(r['counts']):.0f} per square of 1 mm\u00b2 x 0.1 mm = 0.1 \u00b5L\n"
+		f"density = mean x 10000 x dilution {r['df']:g} = {r['density']:.2e} cells per mL \u00b1 {r['error']:.0%} (from the differences between views, or 1 / sqrt(cells) if larger)"))

@@ -461,8 +461,20 @@ class Camera(AbstractCamera):
         if not self.cam.started:
             self.__start_live__()
         frame = self.cam.capture_array("lores")
+        self._yuv = frame                       ## kept for colour()
         w, h = self.cam.camera_config["lores"]["size"]
         return frame[:h, :w]
+
+    def colour(self):
+        """The newest live-view frame in colour: H x W x 3, RGB."""
+        if not self._streaming:
+            self.snap()
+        w, h = self.cam.camera_config["lores"]["size"]
+        ## YUV420: the grey picture, then U and V at half the size. Full range (JPEG).
+        y = self._yuv[:h, :w].astype(np.float32)
+        u, v = (np.kron(half.reshape(h // 2, w // 2), np.ones((2, 2))) - 128.0 for half in self._yuv[h:h * 3 // 2, :w].reshape(2, -1))
+        rgb = np.dstack([y + 1.402 * v, y - 0.344 * u - 0.714 * v, y + 1.772 * u])
+        return np.clip(rgb.round(), 0, 255).astype(np.uint8)
 
     def __start_live__(self):
         """The recording controls and format, on the whole sensor, plus lores."""
