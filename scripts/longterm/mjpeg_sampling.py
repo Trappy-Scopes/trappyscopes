@@ -49,13 +49,13 @@ def create_exp():
 	exp.new_measurementstream("tandh", measurements=["temp", "humidity"])
 	exp.new_measurementstream("acq", monitors=["acq"])
 
-	exp.params["sampling_period_hours"] = 0.5
-	exp.params["sampling_hours"] = 44
+	## Gap between the end of one clip and the start of the next: 9 min gap + 1 min clip = 1 clip every 10 min
+	exp.params["sampling_period_hours"] = 9/60
+	exp.params["sampling_hours"] = 20
 	exp.params["tandh_sampling_period_minutes"] = 5
 
 	
 	exp.attribs["chunk_size_sec"] = 60
-	exp.attribs["fps"] = 25
 	exp.attribs["quality"] = 100
 	exp.attribs["light"] = (0.5,0,0)
 	exp.attribs["camera_mode"] = "vid_mjpeg_tpts"
@@ -67,12 +67,8 @@ def create_exp():
 
 
 	# Protocol
-	os.makedirs("protocols", exist_ok=True)
-	p = Protocol("experiments/masterprotocols/masterprotocol_June26.md")
-	p.write("protocols/masterprotocol_June26.md")
-
-	p = Protocol("experiments/selectswimmers.md")
-	p.write("protocols/selectswimmers.md")
+	Protocol.add_to_experiment("experiments/masterprotocols/masterprotocol_Dec26.md",
+							   "experiments/selectswimmers.md")
 
  
 

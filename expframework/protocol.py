@@ -3,6 +3,7 @@
 # copy()/follow()/enable_shortcuts()/mark_as_executed(). See
 # docs/notes/protocols.md for the full design record.
 
+import logging as log
 import os
 import re
 
@@ -17,9 +18,10 @@ from rich.panel import Panel
 from rich.prompt import Prompt
 from rich.rule import Rule
 from rich.table import Table
+from rich.text import Text
 
 from core.permaconfig.config import TrappyConfig
-from core.gitutil import ensure_cloned, provenance
+from core.gitutil import ensure_cloned, provenance, update_clone
 
 from .experiment import Experiment
 
@@ -226,8 +228,11 @@ def _resolve(name):
     GitHub URL, clone it first -- rather than falling back to a second,
     hardcoded fetch path (the old githubfiles.get_file(), which always
     hit raw.githubusercontent.com/Trappy-Scopes/... regardless of what
-    was actually configured). Returns (full_path, repo_root, relpath)."""
+    was actually configured). A clone made before `name` was added to the
+    repository is updated once (fast-forward only).
+    Returns (full_path, repo_root, relpath)."""
     dirs = _protocols_dirs()
+    failures = []
 
     for repo_root in dirs:
         candidate = os.path.join(repo_root, name)
@@ -237,15 +242,21 @@ def _resolve(name):
     for repo_root in dirs:
         url = _git_dependency_url(repo_root)
         if url:
-            ensure_cloned(url, repo_root)
+            try:
+                if not ensure_cloned(url, repo_root):
+                    update_clone(repo_root)
+            except Exception as e:
+                failures.append(f"{url}: {type(e).__name__}: {str(e).strip()}")
             candidate = os.path.join(repo_root, name)
             if os.path.exists(candidate):
                 return candidate, repo_root, name
 
     raise FileNotFoundError(
         f"Protocol '{name}' not found under any of Experiment.protocols_dirs "
-        f"{dirs}, and no config.git_dependencies entry maps to one of them "
-        f"to clone from."
+        f"{dirs}. "
+        + ("Fetching failed: " + "; ".join(failures) if failures else
+           "Nothing more to fetch: either it is not in the repository, or no "
+           "config.git_dependencies entry maps to one of these directories.")
     )
 
 
@@ -297,6 +308,7 @@ class Protocol:
     def __init__(self, protocol):
         self.name = protocol
         path, repo_root, relpath = _resolve(protocol)
+        self.path = path
         with open(path, encoding="utf-8") as handle:
             self.text = handle.read()
 
@@ -318,6 +330,40 @@ class Protocol:
         self.responses = [[] for _ in self.steps]  # one list of responses per macro step
 
         self._log_loaded()
+
+    @classmethod
+    def add_to_experiment(cls, *names, dest_dir="protocols"):
+        """Load each protocol and write it to `dest_dir` of the experiment. One
+        that cannot be loaded (no network, not in the repository) is an error
+        in the log and a `protocol_load_failed` event, never a crash: the
+        experiment goes on without it. Returns the protocols that were loaded.
+        AI Generated, 2026-12."""
+        loaded = []
+        for name in names:
+            try:
+                protocol = cls(name)
+                os.makedirs(dest_dir, exist_ok=True)
+                protocol.write(os.path.join(dest_dir, os.path.basename(name)))
+                loaded.append(protocol)
+            except Exception as e:
+                error = f"{type(e).__name__}: {e}"
+                log.error(f"Protocol not loaded: {name}: {error}")
+                print(Panel(Text(f"{name}\n{error}"), title="Protocol not loaded", style="red"))
+                if Experiment.current is not None:
+                    Experiment.current.log("protocol_load_failed", attribs={"name": name, "error": error})
+        return loaded
+
+    def _log_payload(self, dest, existed):
+        """The same events as Experiment.copy_payload(), for a protocol file
+        written into the open experiment. Files elsewhere are not payload."""
+        exp = Experiment.current
+        if exp is None:
+            return
+        payload = os.path.relpath(os.path.realpath(dest), os.path.realpath(exp.exp_dir))
+        if payload.startswith(os.pardir):
+            return
+        exp.log("payload_version_change" if existed else "payload_added", attribs={
+            "path": self.path, "payload": payload, "payload_kind": "protocols", "commit": self.commit})
 
     def _publish_remote_link(self):
         """Per-file frontmatter overrides the repo-wide default (config's
@@ -394,8 +440,10 @@ class Protocol:
         """
         if mark_done:
             self.done = [True] * len(self.steps)
+        existed = os.path.exists(path)
         with open(path, "w", encoding="utf-8") as handle:
             handle.write(self._render())
+        self._log_payload(path, existed)
         return path
 
     def copy(self, dest_dir=None):
@@ -408,8 +456,10 @@ class Protocol:
             dest_dir = os.path.join(exp.exp_dir, "protocols")
         os.makedirs(dest_dir, exist_ok=True)
         dest = os.path.join(dest_dir, os.path.basename(self.name))
+        existed = os.path.exists(dest)
         with open(dest, "w", encoding="utf-8") as handle:
             handle.write(self.text)
+        self._log_payload(dest, existed)
         return dest
 
     def show(self):
