@@ -73,8 +73,8 @@ def image_centroid(frame, radius=50, disk_thickness=10, rolling_window=20, reff=
 
     # Right: Intensity profile
     ax3 = fig.add_subplot(gs[0, 1], sharey=ax)
-    ax3.plot(yprof, np.arange(0, len(xprof)), color="blue", alpha=0.5)
-    ax3.plot(rolling_yprof, np.arange(0, len(xprof)), color="k", linestyle="-", alpha=1)
+    ax3.plot(yprof, np.arange(0, len(yprof)), color="blue", alpha=0.5)
+    ax3.plot(rolling_yprof, np.arange(0, len(yprof)), color="k", linestyle="-", alpha=1)
         
     rolling_yprof_short = rolling_xprof
     if reff:
@@ -452,3 +452,119 @@ def profile_trap_boundaries(fov_og, x,y,r, length=20, pad=25):
     return fig, axes, packet
 
 
+def trap_wall_plot(image, trap, half=20, bin_deg=5):
+    """
+    The trap wall all the way round, from the fit of trapfit.detect_trap:
+    1. the image unrolled along the wall; the fitted wall should lie on the dark line,
+    2. wall radius against angle: a circle is flat, an ellipse (tilt, distortion) has two waves,
+    3. wall thickness (sigma of a gaussian) against angle: thicker on one side = less sharp there.
+    Angles as in centroids_plot.png: 0 right, 90 top.
+
+    Replaces profile_trap_boundaries, which looks at 40 px of wall at four places only.
+    AI generated (Claude, Anthropic), 2026-12.
+    """
+    from scipy.ndimage import map_coordinates
+    from scipy.optimize import curve_fit
+
+    wall = trap.wall_profile
+    deg = np.arange(len(wall)) * 360 / len(wall)
+    th = np.deg2rad(deg)
+    off = np.arange(-half, half + 0.25, 0.5)
+
+    def unroll(radius):
+        r = radius + off[:, None]
+        return map_coordinates(image.astype(float), [trap.yc + r * np.sin(th), trap.xc + r * np.cos(th)],
+                               order=1, mode="constant", cval=np.nan)
+
+    def dip(x, depth, mu, sigma, bg):
+        return bg - depth * np.exp(-(x - mu)**2 / (2 * sigma**2))
+
+    along = unroll(wall)                    ## follows the wall, so its shape does not add to the thickness
+    centres = np.arange(bin_deg / 2, 360, bin_deg)
+    sigma = np.full(len(centres), np.nan)
+    for i, c in enumerate(centres):
+        block = along[:, np.abs(deg - c) <= bin_deg / 2]
+        profile = np.nanmean(block, axis=1) if np.isfinite(block).any(axis=1).all() else np.full(len(off), np.nan)
+        if np.isfinite(profile).all():
+            try:
+                popt, _ = curve_fit(dip, off, profile, p0=[np.ptp(profile), 0, 3, np.median(profile)])
+                sigma[i] = abs(popt[2]) if abs(popt[2]) < half / 2 else np.nan
+            except RuntimeError:
+                pass
+
+    dev = wall - trap.r
+    ellipse = 4 * np.abs(np.mean(dev * np.exp(-2j * th)))      ## longest minus shortest radius, 2-wave part
+
+    ink, ink2, blue = "#191919", "#666666", "#257de0"
+    fig, axes = plt.subplots(3, 1, figsize=(14, 9), sharex=True, layout="constrained")
+    axes[0].imshow(unroll(trap.r), extent=(0, 360, -half, half), origin="lower", aspect="auto", cmap="gray")
+    axes[0].plot(deg, dev, color="red", linewidth=1, linestyle="--", label="fitted wall")
+    axes[0].legend(loc="upper right")
+    axes[0].set(ylabel="offset (px)", title="Wall, unrolled")
+
+    axes[1].axhline(0, color="#c2c2c2")
+    axes[1].plot(deg, dev, color=blue, linewidth=1.8)
+    reach = max(3, 1.15 * np.abs(dev).max())
+    axes[1].set(ylabel="offset (px)", ylim=(-reach, reach),
+                title=f"Shape: ellipticity {ellipse:.1f} px")
+
+    axes[2].plot(centres, sigma, "o-", color=blue, linewidth=1.8, markersize=5)
+    if np.isfinite(sigma).any():
+        axes[2].set(ylim=(0, 1.3 * np.nanmax(sigma)),
+                    title=f"Sharpness: {np.nanmin(sigma):.1f} to {np.nanmax(sigma):.1f} px")
+    axes[2].set(ylabel="thickness σ (px)")
+    axes[2].set_xticks(range(0, 361, 45), ["0°\nright", "45°", "90°\ntop", "135°", "180°\nleft", "225°",
+                                           "270°\nbottom", "315°", "360°"])
+    axes[2].set_xlim(0, 360)
+    for ax in axes[1:]:
+        ax.spines[["top", "right"]].set_visible(False)
+        ax.grid(color="#e7e7e7", linewidth=0.8)
+        ax.set_axisbelow(True)
+    for ax in axes:
+        ax.tick_params(colors=ink2)
+        ax.title.set_color(ink)
+    return fig
+
+
+def clipped_sides(shape, trap):
+    """
+    Where the trap leaves the image: {"right": 12.0, ...}, percent of the wall that is outside on each
+    side. Empty if the whole wall is in view. AI generated (Claude, Anthropic), 2026-12.
+    """
+    th = np.linspace(0, 2 * np.pi, len(trap.wall_profile), endpoint=False)
+    r = trap.wall_profile + trap.wall_halfwidth
+    x, y = trap.xc + r * np.cos(th), trap.yc + r * np.sin(th)
+    out = {"left": x < 0, "right": x > shape[1] - 1, "bottom": y < 0, "top": y > shape[0] - 1}
+    return {side: float(100 * o.mean()) for side, o in out.items() if o.any()}
+
+
+def trap_rays_plot(image, trap, clipped):
+    """
+    The rays of the trap fit: each looks for the darkest point in a band around the first estimate of the
+    wall. Blue points are used in the fit, orange ones are rejected (dust, wall outside the image).
+    AI generated (Claude, Anthropic), 2026-12.
+    """
+    from matplotlib.collections import LineCollection
+    rays, used = trap.rays, trap.rays["used"]
+    direction = np.stack([np.cos(rays["angle"]), np.sin(rays["angle"])], axis=1)
+    start = np.array([rays["x0"], rays["y0"]])
+    segments = np.stack([start + rays["r_lo"] * direction, start + rays["r_hi"] * direction], axis=1)
+
+    fig, ax = plt.subplots(figsize=(11, 11), layout="constrained")
+    ax.imshow(image, origin="lower", cmap="gist_gray")
+    ax.add_collection(LineCollection(np.stack([np.tile(start, (len(direction[::10]), 1)), segments[::10, 0]], axis=1),
+                                     colors="#257de0", linewidths=0.4, alpha=0.5))
+    for ok, color, label in ((used, "#257de0", "used"), (~used, "#f47230", "rejected")):
+        ax.add_collection(LineCollection(segments[ok], colors=color, linewidths=0.5, alpha=0.6))
+        ax.plot(rays["x"][ok], rays["y"][ok], ".", color=color, markersize=4, label=f"{label}: {ok.sum()}")
+    th = np.linspace(0, 2 * np.pi, len(trap.wall_profile), endpoint=False)
+    ax.plot(trap.xc + trap.wall_profile * np.cos(th), trap.yc + trap.wall_profile * np.sin(th),
+            color="red", linewidth=0.8, label="fitted wall")
+    ax.set_aspect("equal")
+    reach = trap.r * 1.09
+    ax.set_xlim(min(0, trap.xc - reach), max(image.shape[1], trap.xc + reach))
+    ax.set_ylim(min(0, trap.yc - reach), max(image.shape[0], trap.yc + reach))
+    ax.legend(loc="upper right")
+    ax.set_title("Rays of the trap fit" + (f"\nFOV CLIPPED: {', '.join(clipped)}" if clipped else ""),
+                 color="#dc3c3d" if clipped else "#191919")
+    return fig
