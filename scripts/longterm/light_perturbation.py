@@ -192,18 +192,9 @@ def load_protocols():
 	"""Copy the protocols into the experiment. A missing file is a note, not a
 	crash -- the scopes should not refuse to start over a protocol that has not
 	been written yet."""
-	global exp
-	os.makedirs("protocols", exist_ok=True)
-	for src in ("experiments/masterprotocols/masterprotocol_June26.md",
-				"experiments/selectswimmers.md",
-				"experiments/light_dcmu_perturbation.md"):
-		dst = os.path.join("protocols", os.path.basename(src))
-		try:
-			Protocol(src).write(dst)
-			log.info(f"Loaded protocol: {src}")
-		except Exception as e:
-			print(Panel(f"[red]Protocol not loaded: {src}\n{e}", title="protocol"))
-			exp.note(f"Protocol could not be loaded: {src} ({type(e).__name__}: {e})")
+	Protocol.add_to_experiment("experiments/masterprotocols/masterprotocol_Dec26.md",
+							   "experiments/selectswimmers.md",
+							   "experiments/light_dcmu_perturbation.md")
 
 
 def set_condition(name, force=False):

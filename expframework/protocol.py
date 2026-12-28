@@ -1,5 +1,7 @@
 # Modified by Claude. Refactoring and addition of features.
 
+import logging as log
+import os
 import re
 
 import githubfiles as gitf
@@ -12,6 +14,7 @@ from rich.markdown import Markdown
 from rich.panel import Panel
 from rich.rule import Rule
 from rich.table import Table
+from rich.text import Text
 
 from .experiment import Experiment
 
@@ -159,7 +162,10 @@ class Protocol:
 
     def __init__(self, protocol):
         self.name = protocol
+        self.path = f"https://github.com/Trappy-Scopes/protocols/blob/main/{protocol}"
         self.text = gitf.get_file("protocols", protocol)
+        if self.text is None:
+            raise FileNotFoundError(f"Could not be downloaded: {self.path}")
 
         self.meta, body = _split_frontmatter(self.text)
         self.title, sections = _split_sections(body)
@@ -170,6 +176,28 @@ class Protocol:
         self.steps = _split_macro_steps(sections.get("Steps", ""))
         self.done = [False] * len(self.steps)
         self.responses = [[] for _ in self.steps]  # one list of responses per macro step
+
+    @classmethod
+    def add_to_experiment(cls, *names, dest_dir="protocols"):
+        """Load each protocol and write it to `dest_dir` of the experiment. One
+        that cannot be loaded (no network, not in the repository) is an error
+        in the log and a `protocol_load_failed` event, never a crash: the
+        experiment goes on without it. Returns the protocols that were loaded.
+        AI Generated, 2026-12."""
+        loaded = []
+        for name in names:
+            try:
+                protocol = cls(name)
+                os.makedirs(dest_dir, exist_ok=True)
+                protocol.write(os.path.join(dest_dir, os.path.basename(name)))
+                loaded.append(protocol)
+            except Exception as e:
+                error = f"{type(e).__name__}: {e}"
+                log.error(f"Protocol not loaded: {name}: {error}")
+                print(Panel(Text(f"{name}\n{error}"), title="Protocol not loaded", style="red"))
+                if Experiment.current is not None:
+                    Experiment.current.log("protocol_load_failed", attribs={"name": name, "error": error})
+        return loaded
 
     def _render(self):
         """Serialise the protocol back to its markdown source.

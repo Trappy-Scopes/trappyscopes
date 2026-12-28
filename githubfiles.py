@@ -19,7 +19,7 @@ def get_file(repo, path, branch='main'):
     """
     url = f"https://raw.githubusercontent.com/Trappy-Scopes/{repo}/{branch}/{path}"
     print(url)
-    response = requests.get(url)
+    response = requests.get(url, timeout=15)      ## without internet: an error, not a hang
     if response.status_code == 200:
         return response.text
     else:
