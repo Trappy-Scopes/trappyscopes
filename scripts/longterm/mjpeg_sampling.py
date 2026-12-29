@@ -51,7 +51,7 @@ def create_exp():
 
 	## Gap between the end of one clip and the start of the next: 9 min gap + 1 min clip = 1 clip every 10 min
 	exp.params["sampling_period_hours"] = 9/60
-	exp.params["sampling_hours"] = 20
+	exp.params["sampling_hours"] = 18
 	exp.params["tandh_sampling_period_minutes"] = 5
 
 	
