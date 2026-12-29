@@ -17,8 +17,6 @@ none means mains.
 	connect()        find the pump boards, push bands and envelope, preflight
 	select()         OPTIONAL: pick pumps, air ports and direction (saved on the
 	                 boards), test every mounted pump (FWD / REV), then the deck
-	clean()          the same selection screen, then the cleaning deck: timed
-	                 steps (water, tween 20, water, ...), START ALL / STOP ALL
 	deck()           the deck: POWER / PULSE (mL/min or speed, %, #pulses) /
 	                 clr / SPD+ / SPD-
 	status()         one-shot table
@@ -64,9 +62,7 @@ from actuators.pumps.cleaning import deep_clean as _deep_clean
 from actuators.pumps.remote import hard_reset
 from actuators.pumps.pool import (PumpBoard, PumpPool, FirmwareTooOld, selection_rows,
 								  preview, save_selection, load_selection, reverse_sets,
-								  board_reverse, is_pump_circuit, BuzzerBlink,
-								  STATEDIR as _STATEDIR)
-from actuators.pumps.cleandeck import CleanRun, open_clean_deck
+								  board_reverse, is_pump_circuit, STATEDIR as _STATEDIR)
 from actuators.pumps.pumpdeck import PumpDeck, open_deck, columns, select_pumps
 
 ## ---------------------------------------------------------------- settings
@@ -87,11 +83,6 @@ AIR     = ("8ch",)                  ## air ports with a head on them; () = mains
 SKIP    = {}                        ## e.g. {"8ch": (5, 6)} -- left off the deck
 BEEP_MS = 35                        ## every command; 0 = silent
 TEST_SPEEDS = (0.1, 0.2, 0.5, 1.0)  ## the select() test row's speed pad
-
-## clean(): the steps in order, and the timer each one starts with. Never put
-## bleach next to the IPA (they react): keep a water step on both sides of it.
-CLEAN_STEPS = ("water", "tween 20", "water", "20% IPA", "water", "air")
-CLEAN_TIMER_S = 300
 
 MARKERS = {"BLEACH": "bleach_clean",       ## tubes in bleach, circulated on fast
 		   "AERATION": "media_aeration"}   ## aeration of media/water
@@ -125,8 +116,6 @@ def _worker():
 			fn(*args)
 		except Exception as err:
 			log.error("pump worker: %s", err)
-		finally:
-			_WORK.task_done()
 
 
 threading.Thread(target=_worker, name="pumps-worker", daemon=True).start()
@@ -462,24 +451,6 @@ def beep(label=None, ms=400):
 
 
 ## ---------------------------------------------------------------- the deck
-def _choose(start, title, go):
-	"""The selection screen, from the choice `start` (skip, air) or, with None,
-	what the pool has now. Returns its result, None when it was left."""
-	start = start or (dict((k, v) for k, v in POOL.skipped.items() if v),
-					  [b.label for b in POOL.air])
-	start_rev = reverse_sets(BOARDS, REVERSE) if REVERSE is not None else board_reverse(BOARDS)
-	try:
-		got = select_pumps(selection_rows(BOARDS), skip=start[0], air=start[1],
-						   reverse=start_rev, test=test, test_speeds=TEST_SPEEDS,
-						   test_one=test_one, buzz=BuzzerBlink(BOARDS), go_text=go,
-						   preview=lambda s, a: preview(BOARDS, s, a), title=title)
-	finally:
-		test("stop")                         ## whatever happened on the screen
-	if got is None:
-		emit("[dim]Selection left; nothing changed.[/dim]")
-	return got
-
-
 def select():
 	"""Choose pumps, air ports and direction on the screen, test them, then
 	open the deck. Direction starts from what the boards have saved; a channel
@@ -487,8 +458,18 @@ def select():
 	if not BOARDS:
 		emit("[red]Run connect() first.[/]")
 		return None
-	got = _choose(load_selection(BOARDS, STATEDIR), "pumps", "START DECK ▶")
+	start = load_selection(BOARDS, STATEDIR) or (
+		dict((k, v) for k, v in POOL.skipped.items() if v), [b.label for b in POOL.air])
+	start_rev = reverse_sets(BOARDS, REVERSE) if REVERSE is not None else board_reverse(BOARDS)
+	try:
+		got = select_pumps(selection_rows(BOARDS), skip=start[0], air=start[1],
+						   reverse=start_rev, test=test, test_speeds=TEST_SPEEDS,
+						   test_one=test_one, beep=beep,
+						   preview=lambda s, a: preview(BOARDS, s, a), title="pumps")
+	finally:
+		test("stop")                         ## whatever happened on the screen
 	if got is None:
+		emit("[dim]Selection left; nothing changed.[/dim]")
 		return None
 	save_selection(BOARDS, got["skip"], got["air"], STATEDIR)
 	_build(got["skip"], got["air"])
@@ -522,76 +503,6 @@ def _record(line):
 	speed = DECK.unit_speed(n) if verb == "SPEED" else None
 	exp.mstreams["keypress"](pump="air" if n == POOL.AIR else n, verb=verb, value=value,
 							 applied_speed=speed)
-
-
-## ---------------------------------------------------------------- cleaning deck
-def _stop_modes(pool):
-	"""POWER and PULSE off on the pumps about to be cleaned, or stopping one in the
-	cleaning deck would bring its perfusion back. Returns the pumps that failed."""
-	bad = []
-	for n in pool.numbers():
-		for b, local in pool.locate(n):
-			ok, st = b.link.call("state", b.pumpset.state)
-			st = dict((int(k), v) for k, v in (st or {}).items()).get(local) if ok else None
-			if st is None:
-				bad.append("{} {}".format(b.label, local))
-				continue
-			for verb, on in (("POWER", st.get("fast")), ("PULSE", st.get("pulse"))):
-				if not on:
-					continue
-				ok, _ = b.link.call("command", b.pumpset.command,
-									"PUMP {} {} OFF".format(local, verb), 0)
-				if ok:
-					emit("[yellow]{} {}: {} was on -- switched off for cleaning.[/]".format(
-							b.label, local, verb))
-				else:
-					bad.append("{} {}".format(b.label, local))
-	return bad
-
-
-def _log_clean(what, attribs):
-	if exp is None:
-		return
-	exp.log("pump_clean", attribs=dict(attribs, action=what))
-	if what in ("step_done", "stop"):
-		exp.__save__()
-
-
-def clean():
-	"""Clean the tubing: choose pumps, air and direction, then the cleaning deck
-	(actuators/pumps/cleandeck.py). NO CHIP CONNECTED.
-
-	The pumps chosen here are remembered apart from select()'s; the direction is
-	the pump's own and is shared. The perfusion deck keeps its pumps, but a pump
-	that was running is switched off and stays off. Leaving stops every pump."""
-	if not BOARDS:
-		emit("[red]Run connect() first.[/]")
-		return None
-	got = _choose(load_selection(BOARDS, STATEDIR, prefix="clean_")
-				  or load_selection(BOARDS, STATEDIR), "clean", "CLEAN ▶")
-	if got is None:
-		return None
-	save_selection(BOARDS, got["skip"], got["air"], STATEDIR, prefix="clean_")
-	pool = PumpPool(BOARDS, air=tuple(got["air"]), skip=got["skip"], beep_ms=BEEP_MS,
-					statedir=None)
-	if not pool.numbers():
-		emit("[red]No pumps chosen.[/]")
-		return None
-	set_direction(got["reverse"])
-	_WORK.join()                             ## the selection's STOP TESTS has gone out
-	bad = _stop_modes(pool)
-	if bad:
-		emit("[red]No answer from {} -- not cleaning. See link().[/]".format(", ".join(bad)))
-		return None
-	run = CleanRun(pool, reverse=got["reverse"], steps=CLEAN_STEPS,
-				   timer_s=CLEAN_TIMER_S, on_event=_log_clean)
-	stuck = open_clean_deck(run, banner="SIMULATED" if SIMULATED else "REAL PUMPS")
-	if stuck:
-		emit("[bold red]{} did not confirm the stop[/] -- panic(), or pull the "
-			 "supply.".format(", ".join(stuck)))
-	else:
-		emit("[green]Cleaning deck closed; its pumps are stopped.[/]")
-	return run
 
 
 ## ---------------------------------------------------------------- deep clean

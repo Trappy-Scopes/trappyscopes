@@ -13,7 +13,6 @@ Runs in the trappyscopes CLI, or in a plain Python from the repository root:
 
 	exec(open("scripts/pumps/pump_deck_test.py").read())     # opens the deck
 	select()          # pumps, air, fwd / REV, the test row; then the deck
-	clean()           # the same screen, then the cleaning deck
 	deck()            # reopen the deck; q / Esc / Exit leave it
 	air("8ch", "4ch") # AIR to two ports at once;  air()  = mains
 	status()          # one row per pump, and the beeps per board
