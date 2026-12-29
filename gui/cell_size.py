@@ -440,10 +440,25 @@ def _outline_share(folder, first, every):
 
 ## ------------------------------- fast count -------------------------------
 
+SPECK = 0.6          # what is smaller than this many cell diameters is not counted as a cell
+
+
+def on_optics(spots, pixels=6):
+	"""
+	Which spots are dirt on the camera or the lenses: those at the same pixel in three
+	views or more. Cells move with the slide, dirt on the optics does not.
+	"""
+	from scipy.spatial.distance import cdist
+	places, views = np.array([(s["y"], s["x"]) for s in spots]).reshape(-1, 2), np.array([s["view"] for s in spots])
+	near = cdist(places, places) < pixels
+	return sum(near[:, views == v].any(axis=1) for v in set(views)) >= 3
+
+
 def count_cells(views, um_px, cell_um=11, df=1):
 	"""
 	Count the cells in the 1 mm corner square of the hemocytometer, without Cellpose.
 	Unlike for the sizes, a cell may be out of focus: it is still in the volume.
+	Not counted are specks, and dirt on the optics (which takes three views to recognise).
 
 	A view rarely shows the whole square, but how much it shows is known from the grid:
 	    count for the whole square = cells seen / visible part of its 1 mm2
@@ -464,6 +479,10 @@ def count_cells(views, um_px, cell_um=11, df=1):
 			if not square[spot["y"], spot["x"]]:
 				spot["why"] = "outside"
 			spots.append({"view": v, **spot})
+	inside = [spot for spot in spots if spot["why"] != "outside"]
+	for spot, dirt in zip(inside, on_optics(inside) if inside else []):
+		if not spot["why"]:
+			spot["why"] = "dirt" if dirt else "speck" if 2 * radii(spot["area"]) < SPECK * cell_um else ""
 	seen = [sum(s["view"] == v and not s["why"] for s in spots) for v in range(len(views))]
 	counts = np.array([n / area for n, area in zip(seen, visible) if area])
 	if not len(counts):
@@ -506,9 +525,12 @@ def summary(cells):
 
 def describe_count(result):
 	unread = [str(v) for v, area in enumerate(result["visible"], 1) if not area]
+	why = [s["why"] for s in result["spots"]]
 	return (f"seen {' + '.join(map(str, result['seen']))} = {sum(result['seen'])} cells\n"
 			f"in {sum(result['visible']):.2f} of {len(result['counts'])} squares: {np.mean(result['counts']):.0f} per square\n"
-			f"{result['density']:.2e} cells/mL \u00b1 {result['error']:.0%}, dilution x{result['df']:g}"
+			f"{result['density']:.2e} cells/mL \u00b1 {result['error']:.0%}, dilution x{result['df']:g}\n"
+			f"not counted: {why.count('speck')} specks, "
+			+ (f"{why.count('dirt')} times dirt on the optics" if len(result["seen"]) > 2 else "dirt on the optics needs 3 views")
 			+ (f"\nno grid square found in view {', '.join(unread)}: not used" if unread else ""))
 
 
