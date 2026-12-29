@@ -618,6 +618,51 @@ def _reversed(board, reverse):
 	return want
 
 
+## ===================================================================== buzzer
+class BuzzerBlink:
+	"""Boards' buzzers beeping on and off until told to stop: a wiring check.
+	AI Generated (Claude, Anthropic), 2026-12-29.
+
+		buzz = BuzzerBlink(boards)
+		buzz.toggle("8ch");  buzz.status("8ch")   ## "on", "off", or what is wrong
+		buzz.stop()
+
+	One thread per blinking board; each beep is one short call on its link."""
+
+	def __init__(self, boards, on_ms=150, off_s=0.35):
+		self.boards = dict((b.label, b) for b in boards)
+		self.on_ms, self.off_s = int(on_ms), off_s
+		self._halts = {}
+		self._said = {}
+
+	def toggle(self, label):
+		if self.is_on(label):
+			self._halts.pop(label).set()
+			return False
+		halt = self._halts[label] = threading.Event()
+		self._said[label] = "on"
+		threading.Thread(target=self._run, args=(self.boards[label], halt),
+						 name="buzzer-" + label, daemon=True).start()
+		return True
+
+	def is_on(self, label):
+		return label in self._halts
+
+	def status(self, label):
+		return self._said.get(label, "on") if self.is_on(label) else "off"
+
+	def stop(self):
+		for label in list(self._halts):
+			self._halts.pop(label).set()
+
+	def _run(self, b, halt):
+		while not halt.is_set():
+			ok, beeped = b.link.call("beep", b.pumpset.beep, self.on_ms)
+			self._said[b.label] = ("no answer" if not ok else
+								   "on" if beeped else "no buzzer")
+			halt.wait(self.off_s)
+
+
 ## ===================================================================== selection
 def reverse_sets(boards, reverse):
 	"""{board label: [local numbers reversed]} for a REVERSE spec. What the
@@ -660,8 +705,9 @@ def preview(boards, skip, air):
 	return " · ".join(parts) if pool._map else "no pumps"
 
 
-def save_selection(boards, skip, air, statedir=STATEDIR):
-	"""Remember the choice on each pump's own shelf."""
+def save_selection(boards, skip, air, statedir=STATEDIR, prefix=""):
+	"""Remember the choice on each pump's own shelf. prefix="clean_" keeps the
+	cleaning deck's choice apart from the perfusion one."""
 	if not statedir:
 		return
 	for b in boards:
@@ -671,13 +717,13 @@ def save_selection(boards, skip, air, statedir=STATEDIR):
 			if s is None:
 				continue
 			if local == b.air:
-				s["air_head"] = b.label in air
+				s[prefix + "air_head"] = b.label in air
 			else:
-				s["selected"] = local not in gone
+				s[prefix + "selected"] = local not in gone
 			_sync(s)
 
 
-def load_selection(boards, statedir=STATEDIR):
+def load_selection(boards, statedir=STATEDIR, prefix=""):
 	"""(skip, air) remembered on the shelves, or None if nothing was saved."""
 	if not statedir:
 		return None
@@ -688,13 +734,13 @@ def load_selection(boards, statedir=STATEDIR):
 			if s is None:
 				continue
 			try:
-				if local == b.air and "air_head" in s:
+				if local == b.air and prefix + "air_head" in s:
 					seen = True
-					if s["air_head"]:
+					if s[prefix + "air_head"]:
 						air.append(b.label)
-				elif local != b.air and "selected" in s:
+				elif local != b.air and prefix + "selected" in s:
 					seen = True
-					if not s["selected"]:
+					if not s[prefix + "selected"]:
 						skip.setdefault(b.label, set()).add(local)
 			except Exception:
 				continue

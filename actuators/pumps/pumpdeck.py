@@ -785,7 +785,8 @@ TEST_SPEEDS = (0.1, 0.2, 0.5, 1.0)
 
 
 def select_pumps(rows, skip=None, air=(), preview=None, title="pumps", reverse=None,
-				 test=None, test_speeds=TEST_SPEEDS, test_one=None, beep=None):
+				 test=None, test_speeds=TEST_SPEEDS, test_one=None, beep=None,
+				 buzz=None, go_text="START DECK ▶"):
 	"""The optional screen before the deck: which pumps and air ports are in,
 	their direction, and a wiring test.
 
@@ -812,6 +813,9 @@ def select_pumps(rows, skip=None, air=(), preview=None, title="pumps", reverse=N
 	    test_one fn(label, target, action, speed): given, the "test" line, one
 	            pad per pump (target "air" for the air port).
 	    beep    fn(label): given, the board's name pad sounds its buzzer.
+	    buzz    pool.BuzzerBlink, instead of beep: the name pad starts and stops
+	            that board's buzzer blinking; it stops on leaving.
+	    go_text the text on the pad that accepts the choice.
 	All callbacks run on the screen's thread, so they must only queue work.
 
 	Returns {"skip": {...}, "air": [...]} on START DECK, None on Exit / q.
@@ -930,6 +934,9 @@ def select_pumps(rows, skip=None, air=(), preview=None, title="pumps", reverse=N
 			except Exception as err:
 				self.log("beep {} failed: {}".format(lab, err))
 
+		def _buzz(self, lab):
+			self.log("buzzer {} {}".format(lab, "blinking" if buzz.toggle(lab) else "off"))
+
 		def _exit(self):
 			if one:
 				self._stop_tests(quiet=True)
@@ -950,10 +957,24 @@ def select_pumps(rows, skip=None, air=(), preview=None, title="pumps", reverse=N
 			cols = list(r["cols"])
 			has_air = bool(r.get("air"))
 			n = len(cols) + (1 if has_air else 0)
-			name = (self._pad("{} beep".format(lab), lambda lab=lab: "♪ " + lab,
-							  lambda: _paint((120, 90, 10), bold=True),
-							  lambda lab=lab: self._beep(lab), height=1)
-					if beep is not None else None)
+			name = None
+			if buzz is not None:
+				def buzz_text(lab=lab):
+					st = buzz.status(lab)
+					return "♪ " + lab + {"off": "", "on": " ♪ tap = off"}.get(st, ": " + st)
+
+				def buzz_colour(lab=lab):
+					st = buzz.status(lab)
+					if st in ("off", "on"):
+						return _paint((255, 200, 40) if st == "on" and _blink_on()
+									  else (120, 90, 10))
+					return _paint((200, 20, 20))
+				name = self._pad("{} buzzer".format(lab), buzz_text, buzz_colour,
+								 lambda lab=lab: self._buzz(lab), height=1)
+			elif beep is not None:
+				name = self._pad("{} beep".format(lab), lambda lab=lab: "♪ " + lab,
+								 lambda: _paint((120, 90, 10), bold=True),
+								 lambda lab=lab: self._beep(lab), height=1)
 			parts = [name.window if name else text_cell("── {} ──".format(lab))]
 			lines["name"].append(name)
 			parts.append(VSplit([text_cell(text) for _, text in cols] +
@@ -1029,7 +1050,7 @@ def select_pumps(rows, skip=None, air=(), preview=None, title="pumps", reverse=N
 										lambda: _paint((200, 20, 20) if one else (90, 20, 20)),
 										self._stop_tests, height=H,
 										width=Dimension(min=6, preferred=10)))
-			go = [self._pad("START", lambda: "START DECK ▶", lambda: _paint(GREEN),
+			go = [self._pad("START", lambda: go_text, lambda: _paint(GREEN),
 							self._start, height=H, width=Dimension(min=12, preferred=16)),
 				  self._pad("Exit", lambda: "Exit", lambda: _paint((70, 70, 70), bold=False),
 							self._exit, height=H, width=Dimension(min=4, preferred=8))]
@@ -1054,6 +1075,10 @@ def select_pumps(rows, skip=None, air=(), preview=None, title="pumps", reverse=N
 						   bottom_row, Window(), log_line]), grid
 
 	view = Selector()
-	with QuietTerminal(lambda text, level="info": None):
-		view.run()
+	try:
+		with QuietTerminal(lambda text, level="info": None):
+			view.run()
+	finally:
+		if buzz is not None:
+			buzz.stop()
 	return done.get("result")
