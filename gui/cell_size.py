@@ -265,25 +265,35 @@ def _pieces(views, spots, zoom):
 
 def measure_shape(cell, piece, um_px):
 	"""Fit an ellipse to an outlined cell (scikit-image's regionprops: the ellipse with
-	the same second moments). Sizes in um; the area is the ellipse's."""
+	the same second moments). Sizes in um; the area is the ellipse's. outline (points) and
+	centre are in um from the middle of the piece, turn is the angle of the long axis."""
 	from scipy.ndimage import binary_dilation, binary_erosion, gaussian_gradient_magnitude
 	from skimage.draw import ellipse
-	from skimage.measure import regionprops
+	from skimage.measure import find_contours, regionprops
 	fit = regionprops(cell.astype(int))[0]
+	middle = np.array(cell.shape) // 2
 	long, short = fit.axis_major_length, fit.axis_minor_length
 	oval = np.zeros_like(cell)
 	oval[ellipse(*fit.centroid, long / 2, short / 2, shape=cell.shape, rotation=fit.orientation)] = True
 	border = binary_dilation(cell, iterations=2) & ~binary_erosion(cell, iterations=2)
 	return {"area": np.pi / 4 * long * short * um_px**2, "length": long * um_px, "width": short * um_px,
 			"fit": (cell & oval).sum() / (cell | oval).sum(),                      # 1: a perfect ellipse
-			"sharpness": gaussian_gradient_magnitude(piece, 1.5)[border].mean()}   # low: out of focus
+			"sharpness": gaussian_gradient_magnitude(piece, 1.5)[border].mean(),   # low: out of focus
+			"outline": (max(find_contours(cell, 0.5), key=len) - middle) * um_px,
+			"centre": (np.array(fit.centroid) - middle) * um_px, "turn": fit.orientation}
+
+
+def size_filter(cell_um):
+	"""The smallest and largest diameter in um that counts as a cell."""
+	return SIZES[0] * cell_um, SIZES[1] * cell_um
 
 
 def wrong(cell, cells, cell_um):
 	"""Why an outline is not a good cell, or "" if it is one."""
 	diameter = 2 * radii(cell["area"])
 	sharp = np.percentile([c["sharpness"] for c in cells], 90)
-	if not SIZES[0] * cell_um < diameter < SIZES[1] * cell_um:
+	small, large = size_filter(cell_um)
+	if not small < diameter < large:
 		return "size"
 	if cell["fit"] < 0.93:
 		return "shape"
@@ -339,7 +349,7 @@ def find_spots(img, um_px, cell_um=11):
 	seeds[tuple(peaks.T)] = np.arange(1, len(peaks) + 1)
 	edges = ndi.gaussian_gradient_magnitude(flat, 1.4 / um_px)
 
-	small, large = SIZES[0] * cell_um, SIZES[1] * cell_um
+	small, large = size_filter(cell_um)
 	lump_area = np.bincount(lumps.ravel()) * um_px**2
 	spots = []
 	for spot in regionprops(watershed(-smooth, seeds, mask=dark), intensity_image=np.dstack([darkness, edges])):
@@ -587,7 +597,8 @@ def save_sizes(pictures, cells, field_um, cell_um, most, sample=""):
 				 cells, left_out, PIECE / zoom, most)
 	if len(good) > 1:
 		s = summary(good)
-		_save_figure("3_cell_sizes", cell_plots.sizes_figure, good, s, left_out, field_um, um_px)
+		_save_figure("3_cell_sizes", cell_plots.sizes_figure, good, size_filter(cell_um))
+		_save_figure("4_measured_cells", cell_plots.cells_figure, pictures, good, um_px)
 		stream = _stream("cell_size", ["cells", "radius_um", "radius_spread", "area_um2", "peaks"],
 						 ["sample", "views", "left_out", "field_width_um", "cell_diameter_um", "file"])
 		stream(sample=sample, cells=s["n"], radius_um=float(s["mean_radius"]), radius_spread=float(s["polydispersity"]),
@@ -864,7 +875,9 @@ class CellSizePanel:
 			self.text.value = describe(good, left_out)
 			self.figure.clear()
 			if len(good) > 1:
-				cell_plots.histograms(self.figure.subplots(2, 1), good)
+				area, radius = self.figure.subplots(2, 1)
+				cell_plots.area_plot(area, good, size_filter(cell_um))
+				cell_plots.radius_plot(radius, good, size_filter(cell_um), smooth=True)
 			self.canvas.draw_idle()
 			self._save(save_sizes, pictures, cells, self.width.value, cell_um, most, self.sample.value)
 

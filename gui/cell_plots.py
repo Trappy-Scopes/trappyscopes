@@ -6,6 +6,7 @@ them in the "analysis" folder of the open experiment.
 	grid_figure     1. the scale: grid lines, fit, field width, magnification
 	steps_figure    2. where cells may be, what Cellpose gets, what is kept
 	sizes_figure    3. the size distribution
+	cells_figure    4. every measured cell with its outline
 	count_figure    the fast count and the cell density
 
 AI Generated (Claude, Anthropic), 2026-12-27.
@@ -13,6 +14,7 @@ AI Generated (Claude, Anthropic), 2026-12-27.
 import numpy as np
 
 LINE, KEPT, LEFT_OUT, CROP = "#ff2d95", "#ffd400", "#ff5a4f", "#00d0ff"
+BARS, MODE, SPREAD, FILTERED = "#a9dfd3", "#1f9e89", "#c2410c", "#d9d9d9"
 
 
 def show(ax, img, title=""):
@@ -101,29 +103,82 @@ def steps_figure(figure, views, searches, cells, left_out, crop_px, most):
 			row[2].annotate(left_out[c["label"]], (c["x"], c["y"]), (6, 0), textcoords="offset points", color=LEFT_OUT, fontsize=7, annotation_clip=True, clip_on=True)
 
 
-def histograms(axes, cells):
-	for ax, values, label in zip(axes, ([c["area"] for c in cells], [c["width"] / 2 for c in cells]),
-								 ("cell area (um\u00b2)", "cell radius (um), half the shorter axis")):
-		ax.hist(values, bins="auto", color="#5ec9b3")
-		ax.set_xlabel(label)
+def distribution(ax, values, limits, label, unit, smooth=False):
+	"""
+	Histogram of the values, or their kernel density if smooth, with the mean, the mode
+	and the spread (standard deviation). limits: what the size filter lets through; the
+	axis starts at 0, so the lower limit is on the plot.
+	"""
+	from scipy.stats import gaussian_kde
+	mean, sd, (low, high) = values.mean(), values.std(ddof=1), limits
+	if smooth:
+		x = np.linspace(max(mean - 5 * sd, 0), mean + 5 * sd, 500)
+		density = gaussian_kde(values)(x)
+		top, mode = density.max(), x[density.argmax()]
+		ax.fill_between(x, density, color=BARS)
+		ax.plot(x, density, color=MODE, lw=1.5)
+		ax.plot([mode, mode], [0, top], color=MODE, lw=2, label=f"mode {mode:.3g} {unit}")
+		ax.set_ylabel(f"kernel density (per {unit})")
+	else:
+		counts, edges = np.histogram(values, bins="auto")
+		top, highest = counts.max(), counts.argmax()
+		bars = ax.bar(edges[:-1], counts, np.diff(edges), align="edge", color=BARS, edgecolor="white", lw=0.8)
+		bars[highest].set(facecolor=MODE, label=f"mode {edges[highest:highest + 2].mean():.3g} {unit}")
 		ax.set_ylabel("cells")
+	ax.plot([mean, mean], [0, 1.11 * top], "--", color="#222222", lw=1.3, label=f"mean {mean:.3g} {unit}")
+	ax.plot([mean - sd, mean + sd], [1.06 * top] * 2, color=SPREAD, lw=2.5, label=f"spread \u00b1 {sd:.2g} {unit} ({sd / mean:.0%})")
+
+	right = 1.25 * values.max()
+	ax.axvspan(0, low, color=FILTERED, lw=0, zorder=0)
+	ax.text(low, 1.19 * top, f" size filter: from {low:.3g}", fontsize=7, color="#666666")
+	ax.text(right, 1.19 * top, f"to {high:.3g} {unit} \u2192", fontsize=7, color="#666666", ha="right")
+	ax.set(xlim=(0, right), ylim=(0, 1.27 * top), xlabel=label, title=f"n = {len(values)} cells")
+	ax.spines[["top", "right"]].set_visible(False)
+	ax.legend(loc="upper center", bbox_to_anchor=(0.5, 0), borderaxespad=4.5, frameon=False, fontsize=8)     # below the axis label
 
 
-def sizes_figure(figure, cells, summary, left_out, field_um, um_px):
-	figure.set_size_inches(15, 5)
-	area, radius, words = figure.subplots(1, 3)
-	histograms((area, radius), cells)
-	s = summary
-	reasons = list(left_out.values())
-	words.axis("off")
-	words.text(0, 1, va="top", fontsize=11, s=(
-		f"Scale: {field_um:.1f} um field = {um_px:.4f} um per pixel\n\n"
-		f"Each outline gets an ellipse with length L and width W\n"
-		f"    area = pi / 4 x L x W        radius = W / 2\n\n"
-		f"n = {s['n']} cells        left out: " + (", ".join(f"{reasons.count(r)} {r}" for r in dict.fromkeys(reasons)) or "none") + "\n\n"
-		f"mean radius = {s['mean_radius']:.2f} um  (standard error {s['sem']:.2f} um = sd / sqrt(n))\n\n"
-		f"spread = sd / mean = {s['polydispersity']:.1%}    (narrow: below 15 %)\n\n"
-		f"peaks in the distribution: {s['peaks'] if s['peaks'] is not None else 'needs 50 cells or more'}"))
+def area_plot(ax, cells, filter_um):
+	"""filter_um: smallest and largest diameter that the size filter lets through."""
+	distribution(ax, np.array([c["area"] for c in cells]), np.pi / 4 * np.square(filter_um), "cell area, fitted ellipse (\u00b5m\u00b2)", "\u00b5m\u00b2")
+
+
+def radius_plot(ax, cells, filter_um, smooth=False):
+	"""The radius is half the shorter axis; the filter's is that of a circle with the same area."""
+	distribution(ax, np.array([c["width"] / 2 for c in cells]), np.divide(filter_um, 2), "cell radius (\u00b5m)", "\u00b5m", smooth)
+
+
+def sizes_figure(figure, cells, filter_um):
+	figure.set_size_inches(13, 4.6)
+	area, radius, smooth = figure.subplots(1, 3)
+	area_plot(area, cells, filter_um)
+	radius_plot(radius, cells, filter_um)
+	radius_plot(smooth, cells, filter_um, smooth=True)
+
+
+def cells_figure(figure, pictures, cells, um_px, columns=11):
+	"""Each cell cut out of its picture, the smallest first, with its radius, the outline
+	from Cellpose and the ellipse fitted to it."""
+	from matplotlib.patches import Ellipse
+	cells = sorted(cells, key=lambda c: c["width"])
+	reach = round(0.8 * max(c["length"] for c in cells) / um_px)       # pixels around the middle of a cell
+	tile, rows = 2 * reach + 2, -(-len(cells) // columns)               # one pixel stays white between them
+	pictures = np.asarray(pictures)
+	framed = np.pad(pictures, ((0, 0), (reach, reach), (reach, reach)) + ((0, 0),) * (pictures.ndim - 3), mode="edge")
+	sheet = np.full((rows * tile, columns * tile, *pictures.shape[3:]), 255, np.uint8)
+
+	figure.set_size_inches(15, 15 * rows / columns + 0.5)
+	ax = figure.add_subplot()
+	for number, c in enumerate(cells):
+		top, left = np.array(divmod(number, columns)) * tile
+		sheet[top:top + tile - 1, left:left + tile - 1] = framed[c["view"], c["y"]:c["y"] + tile - 1, c["x"]:c["x"] + tile - 1]
+		middle = np.array([top, left]) + reach
+		outline, centre = middle + c["outline"] / um_px, middle + c["centre"] / um_px
+		ax.plot(outline[:, 1], outline[:, 0], color=CROP, lw=0.6)
+		ax.add_patch(Ellipse(centre[::-1], c["width"] / um_px, c["length"] / um_px, angle=-np.degrees(c["turn"]), fill=False, ec=LINE, lw=0.6, ls="--"))
+		ax.text(left + 0.5, top + 0.5, f"{c['width'] / 2:.1f}", va="top", fontsize=8, color="white", bbox=dict(fc="black", alpha=0.45, lw=0, pad=1))
+	show(ax, sheet, f"The {len(cells)} measured cells and their radius (\u00b5m).  Blue: Cellpose outline.  Pink, dashed: fitted ellipse")
+	ax.images[0].set_interpolation("bicubic")
+	ax.axis("off")
 
 
 def count_figure(figure, views, result):
