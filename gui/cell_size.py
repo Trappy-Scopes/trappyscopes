@@ -308,10 +308,37 @@ def sort_out(cells, cell_um):
 	return [c for c in cells if not reasons[c["label"]]], {label: why for label, why in reasons.items() if why}
 
 
-def same_place(a, b):
-	"""True if two pictures show the same cells. Every 4th pixel is enough; different
-	places gave at most 0.18, the same one moved by 3 pixels 0.26 or more."""
-	return np.corrcoef(_flat(a[::4, ::4]).ravel(), _flat(b[::4, ::4]).ravel())[0, 1] > 0.25
+def same_place(a, b, shape):
+	"""
+	True if two views share cells. a, b: the cells of find_spots() in each, shape: of a view.
+
+	If the stage did not move, the cells are at the same pixels. If it moved, one shift
+	brings the cells of a onto those of b: the shift most pairs of cells agree on.
+	Views of different places had at most 0.2 of their cells in common, of the same 0.85.
+	"""
+	from scipy.spatial import cKDTree
+	from scipy.spatial.distance import cdist
+	a, b = (np.array([(c["y"], c["x"]) for c in cells], float).reshape(-1, 2) for cells in (a, b))
+	if not len(a) or not len(b):
+		return False
+	near = 8                                       # pixels
+	apart = cdist(a, b)
+	if (apart < near).any(axis=1).mean() > 0.8:
+		return True
+	dirt = apart < near / 2                        # dirt on the optics stays at the same pixel
+	a, b = a[~dirt.any(axis=1)], b[~dirt.any(axis=0)]
+	if not len(a) or not len(b):
+		return False
+
+	a = a[::len(a) // 200 + 1]                     # 200 cells are enough, and much faster
+	shifts = (b[:, None] - a).reshape(-1, 2)
+	agree = cKDTree(shifts).query_ball_point(shifts, near, return_length=True)
+	chance = len(a) * len(b) * np.pi * near**2 / np.prod(shape) * np.prod(1 - np.abs(shifts) / shape, axis=1)
+	beyond_chance = (agree - chance) / np.sqrt(chance + 1)
+	best = np.argmax(beyond_chance)
+	moved = a + shifts[best]
+	in_both = ((moved >= 0) & (moved < shape)).all(axis=1).sum()
+	return bool(beyond_chance[best] > 8 and agree[best] > 0.5 * in_both)
 
 
 def _without_lines(img):
@@ -329,7 +356,8 @@ def find_spots(img, um_px, cell_um=11):
 	Every dark spot in an image, as a dict with y, x, area, fit, sharpness and "why" it
 	is not a cell ("" if it is one). Sharp cells are not dark spots but rings, or two dark
 	arcs with bright tips, so small gaps are closed and rings filled first. Touching
-	cells are split (watershed). All steps are scikit-image's or scipy's own.
+	cells are split (watershed), but a round spot of the size of a cell is one cell.
+	All steps are scikit-image's or scipy's own.
 	"""
 	from scipy import ndimage as ndi
 	from skimage.feature import peak_local_max
@@ -346,7 +374,10 @@ def find_spots(img, um_px, cell_um=11):
 	smooth = ndi.gaussian_filter(closed, 1.9 / um_px)
 	peaks = peak_local_max(smooth, min_distance=pixels(3.8), labels=lumps, exclude_border=False)
 	seeds = np.zeros(img.shape, int)
-	seeds[tuple(peaks.T)] = np.arange(1, len(peaks) + 1)
+	one_cell = [lump.label for lump in regionprops(lumps) if lump.solidity > 0.92
+				and lump.axis_minor_length > 0.7 * lump.axis_major_length and 2 * radii(lump.area * um_px**2) < 1.5 * cell_um]
+	lump = lumps[tuple(peaks.T)]
+	seeds[tuple(peaks.T)] = np.where(np.isin(lump, one_cell), len(peaks) + lump, np.arange(1, len(peaks) + 1))
 	edges = ndi.gaussian_gradient_magnitude(flat, 1.4 / um_px)
 
 	small, large = size_filter(cell_um)
@@ -710,6 +741,7 @@ class CellSizePanel:
 		self.fps = live.max_fps
 		_stop.clear()
 		self.views = []                        # captured pictures
+		self.cells_in = []                     # the cells the quick search finds in each of them
 		self.views_done = False                # True once they are measured or counted
 		self.unsaved = []                      # functions that save what was made without an experiment
 
@@ -850,17 +882,26 @@ class CellSizePanel:
 		self._run(analyse, show, "Reading the grid...")
 
 	def capture(self):
+		"""Add the live picture to the views. It replaces those that show the same cells."""
+		if not self.width.value:
+			self.text.value = "Read the scale first, or type the field width."
+			return
 		view = self.live.cam.colour()
+		um_px, cell_um = self.width.value / view.shape[1], self.cell_um.value
 		if self.views_done:                    # measured or counted already: this starts a new set
-			self.views, self.views_done = [], False
-		same = [n for n, before in enumerate(self.views) if same_place(grey(view), grey(before))]
-		if same:
-			self.views[same[0]] = view
-			self.text.value = f"Same place as view {same[0] + 1}: replaced it.\n"
-		else:
-			self.views.append(view)
-			self.text.value = ""
-		self.text.value += f"{len(self.views)} view{'s' * (len(self.views) > 1)} captured. Move on, or measure."
+			self.views, self.cells_in, self.views_done = [], [], False
+
+		def analyse():
+			cells = [c for c in find_spots(grey(view), um_px, cell_um) if not c["why"]]
+			return cells, [n for n, before in enumerate(self.cells_in) if same_place(cells, before, view.shape[:2])]
+
+		def show(result):
+			cells, same = result
+			self.views = [v for n, v in enumerate(self.views) if n not in same] + [view]
+			self.cells_in = [c for n, c in enumerate(self.cells_in) if n not in same] + [cells]
+			self.text.value = f"Same cells as in view {' and '.join(str(n + 1) for n in same)}: replaced it.\n" if same else ""
+			self.text.value += f"{len(self.views)} view{'s' * (len(self.views) > 1)} captured. Move on, or measure."
+		self._run(analyse, show, "Capturing...")
 
 	def measure(self):
 		"""Measure the cells in all captured views, or in the present one if there are none."""
@@ -947,7 +988,7 @@ class CellSizePanel:
 				self.viewer.layers.remove(name)
 
 	def clear(self):
-		self.views, self.views_done, self.unsaved = [], False, []
+		self.views, self.cells_in, self.views_done, self.unsaved = [], [], False, []
 		self._remove_layers()
 		self.figure.clear()
 		self.canvas.draw_idle()
