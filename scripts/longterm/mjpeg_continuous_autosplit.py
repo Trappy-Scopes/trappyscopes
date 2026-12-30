@@ -47,7 +47,7 @@ def populate_exp():
 	exp.attribs["fps"] = 25
 	exp.attribs["exposure_ms"] = 18
 	exp.attribs["quality"] = 100
-	exp.attribs["no_chunks"] = 96  ## 96 x 10 min = 16 h
+	exp.attribs["no_chunks"] = 108  ## 108 x 10 min = 18 h
 	exp.attribs["light"] = (0.5,0,0)
 	exp.attribs["camera_mode"] = "vid_mjpeg_tpts_multi"
 	exp.attribs["group"] = "red_light"
