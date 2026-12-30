@@ -114,6 +114,7 @@ def capture():
 	
 	### Capture
 	try:
+		scope.cam.close()     ## may have been left open since the last clip; open() would fail
 		scope.cam.open()
 		scope.cam.configure()
 		scope.cam.read(exp.attribs["camera_mode"], 
@@ -123,9 +124,9 @@ def capture():
 						quality=exp.attribs["quality"])
 		scope.cam.close()
 	except Exception as e:
-		raise e
+		## Not raised: that would end the scheduler's thread, and with it the run.
 		scope.cam.close()
-		exp.note(f"{split_no} :: acq failed.")
+		exp.note(f"{split_no} :: acq failed: {type(e).__name__}: {e}")
 
 	split_no = split_no + 1
 	#acq.panel()
